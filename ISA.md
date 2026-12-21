@@ -696,8 +696,8 @@ each on its own evidence — not by chasing a score, by fixing or explaining wha
 | 188-194 | packaging | bundle.sh exit 0, plutil probes, launchctl print, PATH-parity live diff | exact | Bash |
 | 195-198 | e2e | interceptor macos AX drive + viewed screenshots + `which` ground truth | live behavior matches claims | interceptor macos, Bash |
 | 199-204 | gates | typecheck, coverage gate, trufflehog, docs grep, signed commit | hard gates | Bash, Read |
-| 345 | Rune port | lockfile has no egui crate, Rune pinned by rev, headless pane tests and viewed screenshots | zero egui crates, all tests pass | cargo test, cargo deny, Read |
-| 346 | Rune idle CPU | CPU over 3 s after two `interceptor macos tree` reads, window covered and in front; `the_monospaced_font_is_registered_before_the_window_opens` guards the known trigger | near idle | manual (interceptor, ps), cargo test |
+| ISC-345 | Rune port | lockfile has no egui crate, Rune pinned by rev, headless pane tests and viewed screenshots | zero egui crates, all tests pass | cargo test, cargo deny, Read |
+| ISC-346 | Rune idle CPU | CPU over 3 s after two `interceptor macos tree` reads, window covered and in front; `the_monospaced_font_is_registered_before_the_window_opens` guards the known trigger | near idle | manual (interceptor, ps), cargo test |
 
 ## Features
 
