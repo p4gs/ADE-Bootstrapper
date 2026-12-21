@@ -1,5 +1,5 @@
 <!-- ade:begin -->
-<!-- Managed by ADE Bootstrapper — generated from .ade/instructions.md; do not hand-edit this block; run `ade translate` to regenerate. content-hash:f47d3df9eb65960c1790a04ca521531db9af9f5dca1b24bfe01779ac1b7a6ebe -->
+<!-- Managed by ADE Bootstrapper — generated from .ade/instructions.md; do not hand-edit this block; run `ade translate` to regenerate. content-hash:99ad1cdc06d7282ce82bef3e0cc070fb367092481336830fe27b6ec5ffcd60a4 -->
 
 # ADE Baseline Instructions
 
@@ -140,7 +140,7 @@ Read in this order and stop as soon as you have what you need:
 ## Two implementations live here — know which one you are editing
 - `crates/` is the **v0.2 Rust implementation** and the shipping artifact:
   `ade-core` (engine: modules, lockfile, audit, managed blocks, harness translation),
-  `ade` (CLI), `ade-control-center` + `ade-status` (native egui macOS apps).
+  `ade` (CLI), `ade-control-center` + `ade-status` (native Rune macOS apps).
 - `src/` and `tests/*.test.ts` are the **v0.1 TypeScript tree, retained as the executable
   oracle**. `scripts/parity-check.sh` bootstraps a repo with each implementation and
   diffs the trees; parity must hold. Rust modules carry `port of src/modules/<x>.ts`

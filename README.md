@@ -29,7 +29,7 @@ plane, no telemetry, and nothing listening on any port.
 **v0.2 is a single static Rust binary** plus two native macOS apps:
 
 - **`ade`** — the CLI (~3 MB, no runtime, no interpreter, no dependencies to install)
-- **ADE Control Center.app** — a native GUI (egui) to see every capability on your
+- **ADE Control Center.app** — a native GUI (Rune) to see every capability on your
   machine: what's installed, what's running, versions, warnings/errors — and to
   install / uninstall / reinstall / update each one, toggle capabilities, and manage
   per-project modules
@@ -88,7 +88,7 @@ Exit codes: `0` success · `1` failure · `2` usage error.
 
 ## The Control Center
 
-The GUI is a **native Rust app** (egui — no webview, no browser, no Electron) driven
+The GUI is a **native Rust app** (Rune — no webview, no browser, no Electron) driven
 entirely in-process by the same `ade-core` engine as the CLI. **Nothing listens on any
 port**: there is no local server, no HTTP, no IPC daemon.
 
@@ -146,7 +146,7 @@ crates/
                        instructions/translate, 15 modules, 7 harness adapters,
                        pipelines, reports, GUI data layer (inventory/jobs/state)
   ade/                 the CLI binary
-  ade-control-center/  native GUI (egui/eframe + AccessKit)
+  ade-control-center/  native GUI (Rune, pinned to one commit)
   ade-status/          menu-bar helper
 src/ + tests/          the TypeScript v0.1 reference implementation — kept as the
                        EXECUTABLE SPECIFICATION; scripts/parity-check.sh proves the

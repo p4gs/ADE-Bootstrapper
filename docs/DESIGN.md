@@ -6,7 +6,7 @@ This document records the architecture. The spec (`ADE Bootstrapper.md`) defines
 ## v0.2 — the all-Rust product (2026-07-25)
 
 v0.2 ports the entire product to Rust (owner-ratified): a single static `ade` binary,
-a native egui Control Center, and a menu-bar helper, all sharing one `ade-core` crate.
+a native Rune Control Center, and a menu-bar helper, all sharing one `ade-core` crate.
 Motivations, in honest priority order: single-binary install (the v0.1 "first install
 Bun" opener contradicted the product's own promise), Windows reach, the hooks hot path
 (per-commit/per-tool-call hooks are now `ade hook …` at native speed and target repos

@@ -4,9 +4,8 @@
 //! choice that can be got wrong (what a row says, which badge it carries,
 //! which button is destructive, what command a fix panel shows) is computed
 //! HERE, tested here, and handed to whichever toolkit is painting the
-//! screen. Two contenders (egui and Dioxus) render these same structs during
-//! the GUI bake-off, which is only a fair comparison if neither one gets to
-//! decide anything the other doesn't.
+//! screen. That is what let the same structs drive egui, Dioxus and Rune in
+//! turn: a toolkit draws these decisions and never makes one.
 //!
 //! The shapes mirror the reference apps the owner picked (Taphouse, Updatest,
 //! Homebrew.app): a source-list sidebar with count pills, a list pane of rows
@@ -36,8 +35,8 @@ pub enum Tone {
     Err,
 }
 
-/// Icons by Lucide name. The GUI crate maps a name to a glyph through the
-/// shipped `codepoints.json`; core only decides WHICH icon a thing gets.
+/// Icons by Lucide name. The GUI crate maps a name to its SVG body
+/// (`icons.rs`); core only decides WHICH icon a thing gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Icon {
     LayoutDashboard,
@@ -86,7 +85,7 @@ pub enum Icon {
 }
 
 impl Icon {
-    /// The Lucide icon name, exactly as it appears in `codepoints.json`.
+    /// The Lucide icon name, exactly as Lucide spells it.
     pub fn lucide_name(self) -> &'static str {
         match self {
             Icon::LayoutDashboard => "layout-dashboard",

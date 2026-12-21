@@ -1,256 +1,183 @@
-//! The inspector — the right pane of a capability group page (Updatest's
-//! detail view). Renders `ade_core::gui::views::InspectorModel`; every label,
-//! value and button in it was decided in core.
-//!
-//! Anatomy, from the reference: a large title with the version under it in
-//! muted text and a one-line description; a row of pill buttons (neutral,
-//! neutral, destructive tinted red); an "Information" heading over a grey
-//! rounded card of label-over-value pairs in two columns; then any issues
-//! and, for manual installs, the guidance in place of an Install button.
+//! The right pane: one provider's facts, what can be done to it, and what is wrong with it.
 
-use crate::app::ax_button;
-use crate::icons;
-use crate::provider_list::tone_pair;
-use crate::theme;
+use crate::app::{EngineCmd, Model};
+use crate::provider_list::state_tile;
+use crate::theme::{self, Palette};
+use crate::ui::{button, fixed, line, para, pressable, section_heading, tone_pair};
+use ade_core::gui::inventory::LifecycleAction;
 use ade_core::gui::views::{ActionButton, Card, InspectorModel, Pair, ProviderAction, Tone};
-use egui::{Color32, CornerRadius, RichText};
+use rune::{col, row, El, ScrollSpec, Tx};
 
-pub(crate) fn inspector(
-    ui: &mut egui::Ui,
-    p: &theme::Palette,
-    model: &InspectorModel,
-) -> Option<ProviderAction> {
-    let mut chosen = None;
-    egui::ScrollArea::vertical()
-        .id_salt("inspector")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.add_space(theme::Space::S4.px());
-            header(ui, p, model);
-            ui.add_space(theme::Space::S12.px());
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = theme::Space::S6.px();
-                for button in &model.actions {
-                    if action_pill(ui, p, button).clicked() {
-                        chosen = Some(button.action);
-                    }
-                }
-            });
-            if let Some(guidance) = &model.guidance {
-                ui.add_space(theme::Space::S8.px());
-                ui.label(
-                    RichText::new(guidance)
-                        .color(p.muted)
-                        .size(theme::SIZE_CAPTION),
-                );
-            }
-            ui.add_space(theme::Space::S20.px());
-            for card in &model.cards {
-                info_card(ui, p, card);
-                ui.add_space(theme::Space::S16.px());
-            }
-            if !model.issues.is_empty() {
-                theme::section_heading(ui, p, "Issues");
-                for issue in &model.issues {
-                    let (_, ink) = tone_pair(p, issue.tone);
-                    // Three stacked lines: the level as an eyebrow, the
-                    // message, the remediation. As one wrapped row the three
-                    // ran into a single line with the fix starting
-                    // mid-sentence, and a wrapped message's box sat under
-                    // the level label.
-                    ui.spacing_mut().item_spacing.y = theme::Space::S2.px();
-                    ui.label(
-                        RichText::new(&issue.level_label)
-                            .color(ink)
-                            .font(theme::semibold(theme::SIZE_CAPTION)),
-                    );
-                    ui.add(
-                        egui::Label::new(RichText::new(&issue.message).size(theme::SIZE_BODY))
-                            .wrap(),
-                    );
-                    if let Some(fix) = &issue.remediation {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(fix).color(p.muted).size(theme::SIZE_CAPTION),
-                            )
-                            .wrap(),
-                        );
-                    }
-                    ui.add_space(theme::Space::S8.px());
-                }
-            }
-        });
-    chosen
-}
-
-fn header(ui: &mut egui::Ui, p: &theme::Palette, model: &InspectorModel) {
-    ui.horizontal(|ui| {
-        let (fill, ink) = tone_pair(p, model.state.tone());
-        let side = 40.0;
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
-        ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
-        let glyph = ui.painter().layout_no_wrap(
-            icons::glyph(model.state.icon()).to_string(),
-            theme::icon_font(20.0),
-            ink,
+pub fn inspector(p: &Palette, id: &str, model: &InspectorModel) -> El {
+    let mut body = col()
+        .w_full()
+        .gap(theme::S12)
+        .child(header(p, model))
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(theme::S6)
+                .children(model.actions.iter().map(|b| action_pill(p, id, b))),
         );
-        ui.painter()
-            .galley(rect.center() - glyph.size() * 0.5, glyph, ink);
-        ui.add_space(theme::Space::S4.px());
-        // The text block is pinned to the width left of the tile: the title
-        // elides (full name on hover), the version wraps. Left unbounded, a
-        // long version ran past the pane and was clipped mid-glyph.
-        let width = ui.available_width().max(0.0);
-        ui.vertical(|ui| {
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing.y = theme::Space::S2.px();
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&model.title)
-                        .font(theme::semibold(theme::SIZE_TITLE))
-                        .color(p.text),
-                )
-                .truncate(),
-            )
-            .on_hover_text(&model.title);
-            if let Some(version) = &model.version {
-                ui.add(
-                    egui::Label::new(RichText::new(version).color(p.muted).size(theme::SIZE_BODY))
-                        .wrap(),
-                );
-            }
-        });
-    });
-    ui.add_space(theme::Space::S6.px());
-    ui.label(
-        RichText::new(&model.description)
-            .color(p.muted)
-            .size(theme::SIZE_BODY),
-    );
-}
-
-/// A pill button: neutral rest fill, or the error tint with red text for a
-/// destructive action; disabled while a job for this capability runs.
-fn action_pill(ui: &mut egui::Ui, p: &theme::Palette, button: &ActionButton) -> egui::Response {
-    let ax = format!("{} {}", button.label, "provider");
-    if button.destructive {
-        let response = ui.add_enabled_ui(button.enabled, |ui| {
-            destructive_pill(ui, p, &button.label, &ax)
-        });
-        response.inner
-    } else {
-        ax_button(ui, &button.label, &ax, None, button.enabled)
+    if let Some(guidance) = &model.guidance {
+        body = body.child(para(guidance, theme::regular(theme::SIZE_CAPTION), p.muted));
     }
-}
-
-fn destructive_pill(ui: &mut egui::Ui, p: &theme::Palette, text: &str, ax: &str) -> egui::Response {
-    let (fill, ink) = tone_pair(p, Tone::Err);
-    let button = egui::Button::new(RichText::new(text).color(ink).size(theme::SIZE_BODY))
-        .fill(fill)
-        .stroke(egui::Stroke::NONE)
-        .wrap_mode(egui::TextWrapMode::Extend)
-        .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL));
-    let response = ui.add(button);
-    let label = ax.to_string();
-    response.widget_info(move || {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.clone())
-    });
-    response
-}
-
-/// The grey rounded card of label-over-value pairs, two per row.
-fn info_card(ui: &mut egui::Ui, p: &theme::Palette, card: &Card) {
-    if let Some(title) = &card.title {
-        theme::section_heading(ui, p, title);
-    }
-    egui::Frame::new()
-        .fill(p.panel)
-        .corner_radius(CornerRadius::same(theme::RADIUS_CONTAINER))
-        .inner_margin(theme::margin(theme::Space::S16, theme::Space::S12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let full_w = ui.available_width();
-            let gap = theme::Space::S16.px();
-            let col_w = (full_w - gap) * 0.5;
-            // Pairs whose value fits half the card share a row, two up; a
-            // value that does not fit takes the full width on its own row.
-            // Wrapping a long version or package name inside a half-width
-            // column broke it mid-token at the pane's 300pt minimum.
-            let fits = |pair: &Pair| {
-                ui.painter()
-                    .layout_no_wrap(
-                        pair.value.clone(),
-                        egui::FontId::proportional(theme::SIZE_BODY),
+    body = body.children(model.cards.iter().map(|c| info_card(p, c)));
+    if !model.issues.is_empty() {
+        body = body
+            .child(section_heading(p, "Issues"))
+            .children(model.issues.iter().map(|issue| {
+                let (_, ink) = tone_pair(p, issue.tone);
+                // Three lines, not one wrapped row, so a fix never starts mid-sentence.
+                col()
+                    .w_full()
+                    .gap(theme::S2)
+                    .child(fixed(
+                        &issue.level_label,
+                        theme::semibold(theme::SIZE_CAPTION),
+                        ink,
+                    ))
+                    .child(para(
+                        &issue.message,
+                        theme::regular(theme::SIZE_BODY),
                         p.text,
+                    ))
+                    .children(
+                        issue
+                            .remediation
+                            .iter()
+                            .map(|fix| para(fix, theme::regular(theme::SIZE_CAPTION), p.muted)),
                     )
-                    .size()
-                    .x
-                    <= col_w
-            };
-            let mut rows: Vec<Vec<&Pair>> = Vec::new();
-            for pair in &card.pairs {
-                let wide = !fits(pair);
-                match rows.last_mut() {
-                    Some(row) if !wide && row.len() == 1 && fits(row[0]) => row.push(pair),
-                    _ => rows.push(vec![pair]),
-                }
-            }
-            ui.spacing_mut().item_spacing.y = theme::Space::S12.px();
-            for row in rows {
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    let width = if row.len() == 2 { col_w } else { full_w };
-                    for pair in row {
-                        info_pair(ui, p, pair, width);
-                    }
-                });
-            }
-        });
+            }));
+    }
+    col()
+        .key(format!("inspector-{id}"))
+        .role("region")
+        .label("Inspector")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(body)
 }
 
-/// One label-over-value pair, `width` wide. A link value elides with the
-/// full text on hover; a plain value wraps.
-fn info_pair(ui: &mut egui::Ui, p: &theme::Palette, pair: &Pair, width: f32) {
-    ui.vertical(|ui| {
-        ui.set_width(width);
-        ui.set_max_width(width);
-        ui.spacing_mut().item_spacing.y = theme::Space::S2.px();
-        ui.label(
-            RichText::new(&pair.label)
-                .color(p.muted)
-                .size(theme::SIZE_CAPTION),
-        );
-        if pair.link {
-            let ax = format!("Open {}", pair.label);
-            let response = ui
-                .add(
-                    egui::Label::new(
-                        RichText::new(&pair.value)
-                            .color(p.info)
-                            .size(theme::SIZE_BODY),
-                    )
-                    .truncate()
-                    .sense(egui::Sense::click()),
-                )
-                .on_hover_text(&pair.value);
-            response.widget_info(move || {
-                egui::WidgetInfo::labeled(egui::WidgetType::Link, true, ax.clone())
-            });
-        } else {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&pair.value)
-                        .color(p.text)
-                        .size(theme::SIZE_BODY),
-                )
-                .wrap(),
-            );
+fn header(p: &Palette, model: &InspectorModel) -> El {
+    let mut words = col().grow(1.0).shrink().min_w(0.0).gap(theme::S2).child(
+        line(&model.title, theme::semibold(theme::SIZE_TITLE), p.text)
+            .key("inspector-title")
+            .role("heading")
+            .help_when_truncated(&model.title),
+    );
+    if let Some(version) = &model.version {
+        words = words.child(para(version, theme::regular(theme::SIZE_BODY), p.muted));
+    }
+    col()
+        .w_full()
+        .gap(theme::S6)
+        .child(
+            row()
+                .w_full()
+                .gap(theme::S12)
+                .items_center()
+                .child(state_tile(p, model.state, 40.0))
+                .child(words),
+        )
+        .child(para(
+            &model.description,
+            theme::regular(theme::SIZE_BODY),
+            p.muted,
+        ))
+}
+
+/// Uninstall goes through the confirmation that states its coverage cost; the rest start at once.
+fn run(m: &mut Model, id: &str, action: ProviderAction) {
+    let id = id.to_string();
+    match action {
+        ProviderAction::Lifecycle(LifecycleAction::Uninstall) => {
+            m.local.confirm = Some((id, LifecycleAction::Uninstall));
         }
-    });
+        ProviderAction::Lifecycle(action) => m.emit(EngineCmd::StartAction { id, action }),
+        ProviderAction::Enable => m.emit(EngineCmd::SetCapabilityEnabled { id, enabled: true }),
+        ProviderAction::Disable => m.emit(EngineCmd::SetCapabilityEnabled { id, enabled: false }),
+    }
 }
 
-/// Ink for a tone, for callers that only need text colour.
-#[allow(dead_code)]
-pub(crate) fn tone_ink(p: &theme::Palette, tone: Tone) -> Color32 {
-    tone_pair(p, tone).1
+fn action_pill(p: &Palette, id: &str, b: &ActionButton) -> El {
+    let ax = format!("{} provider", b.label);
+    let (id, action) = (id.to_string(), b.action);
+    let act = move |m: &mut Model, _: &mut Tx| run(m, &id, action);
+    if !b.destructive {
+        return button(p, &b.label, &ax, None, b.enabled, act);
+    }
+    let (fill, ink) = tone_pair(p, Tone::Err);
+    let ink = if b.enabled { ink } else { p.disabled_text };
+    let e = row()
+        .h(26.0)
+        .px(theme::S12)
+        .items_center()
+        .fill(fill)
+        .hover_fill(theme::blend_over(fill, p.fill_hover_lift))
+        .child(fixed(&b.label, theme::regular(theme::SIZE_BODY), ink));
+    pressable(e, p, &ax, theme::RADIUS_CONTROL, b.enabled, act)
+}
+
+/// Label over value, two to a row while both fit. Half a row is each pair's starting width, so a
+/// long value wraps onto a row of its own rather than breaking mid-token.
+fn info_card(p: &Palette, card: &Card) -> El {
+    let pairs = row()
+        .w_full()
+        .flex_wrap()
+        .gap(theme::S12)
+        .px(theme::S16)
+        .py(theme::S12)
+        .radius(theme::RADIUS_CONTAINER)
+        .fill(p.panel)
+        .children(card.pairs.iter().map(|pair| info_pair(p, pair)));
+    col()
+        .w_full()
+        .gap(theme::S6)
+        .children(card.title.iter().map(|title| section_heading(p, title)))
+        .child(pairs)
+}
+
+/// Characters of body text that fit half the narrowest inspector's card.
+const HALF_ROW_CHARS: usize = 15;
+
+fn info_pair(p: &Palette, pair: &Pair) -> El {
+    let body = theme::regular(theme::SIZE_BODY);
+    let value = if pair.link {
+        let target = pair.value.clone();
+        let e = row()
+            .max_w_full()
+            .child(line(&pair.value, body, p.info).help_when_truncated(&pair.value));
+        pressable(
+            e,
+            p,
+            &format!("Open {}", pair.label),
+            3.0,
+            true,
+            move |m: &mut Model, tx| {
+                if tx.open_url(&target).is_err() {
+                    m.snapshot.toast = Some(format!("Could not open {target}"));
+                }
+            },
+        )
+        .role("link")
+    } else {
+        para(&pair.value, body, p.text).selectable(true)
+    };
+    let e = col()
+        .gap(theme::S2)
+        .child(fixed(
+            &pair.label,
+            theme::regular(theme::SIZE_CAPTION),
+            p.muted,
+        ))
+        .child(value);
+    if pair.value.chars().count() <= HALF_ROW_CHARS {
+        e.flex_basis_frac(0.45).min_w(0.0)
+    } else {
+        e.w_full()
+    }
 }

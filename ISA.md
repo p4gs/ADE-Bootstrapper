@@ -5,10 +5,10 @@ project: ADE-Bootstrapper
 effort: E4
 effort_source: ultracode
 phase: build
-progress: 269/270
+progress: 270/272
 mode: autonomous
 started: 2026-07-12T08:49:30Z
-updated: 2026-08-23T18:05:00Z
+updated: 2026-12-20T01:50:31Z
 principal_stated_goal: "Update ADE Bootstrapper so it has a GUI application and task bar helper so it's easy for users to see what capabilities/tools are installed and running on their laptop/desktop. This should allow users to enable, disable, uninstall, reinstall, install, and update to the latest version for each capability/tool. It also will allow them to see errors or warnings related to each capability/tool. You must fully test this end to end on my machine to ensure it's working as intended. Use Interceptor MacOS bridge to do so"
 principal_goal_revision_2026_07_25: "Wait - this GUI app should be an OS native app, not a web app. It should be built in Rust as much as possible. The GUI should be sleak, modern, and polished."
 principal_goal_revision_2026_08_22: "Scan p4gs/ade-bootstrapper and then remediate ALL findings and gaps in its SSCS posture."
@@ -344,6 +344,8 @@ Ship ADE Bootstrapper v0.1: a zero-runtime-dependency Bun/TypeScript CLI (`ade`)
 
 #### macOS packaging (Rust apps)
 
+- [x] ISC-345: the Control Center and ADE Status are built on Rune pinned to commit e3d4646fecabbf0f40554cc13dc5ba7749964a4d, with every egui pane and feature kept and no egui crate in the lockfile
+- [ ] ISC-346: the Rune Control Center stays near idle CPU after an accessibility client reads its window, in the background and in front
 - [x] ISC-188: the bundle script packages both binaries into valid app bundles — `ADE Control Center.app` (regular app) and `ADE Status.app` (`LSUIElement=true`) — with correct Info.plist (bundle ids `com.ade-bootstrapper.control-center` / `.status`, space-free executable names)
 - [x] ISC-189: ADE Status: the tray refreshes from ade-core detection on a timeout budget shorter than its poll interval; the icon reflects aggregate status (ok/warn/error/degraded); the menu lists per-capability lines (core-formatted glyph+label), counts incl. running jobs from `jobs.json`, "Open Control Center", and Quit
 - [ ] ISC-190: tray degradation: when detection itself fails the menu still opens with a degraded notice and "Open Control Center"/"Quit" keep working — the tray never hangs and never crashes (live-proven)
@@ -694,6 +696,8 @@ each on its own evidence — not by chasing a score, by fixing or explaining wha
 | 188-194 | packaging | bundle.sh exit 0, plutil probes, launchctl print, PATH-parity live diff | exact | Bash |
 | 195-198 | e2e | interceptor macos AX drive + viewed screenshots + `which` ground truth | live behavior matches claims | interceptor macos, Bash |
 | 199-204 | gates | typecheck, coverage gate, trufflehog, docs grep, signed commit | hard gates | Bash, Read |
+| 345 | Rune port | lockfile has no egui crate, Rune pinned by rev, headless pane tests and viewed screenshots | zero egui crates, all tests pass | cargo test, cargo deny, Read |
+| 346 | Rune idle CPU | CPU over 3 s after two `interceptor macos tree` reads, window covered and in front; `the_monospaced_font_is_registered_before_the_window_opens` guards the known trigger | near idle | manual (interceptor, ps), cargo test |
 
 ## Features
 
@@ -737,6 +741,26 @@ each on its own evidence — not by chasing a score, by fixing or explaining wha
 | gui-gates | typecheck/coverage/secrets/docs/ship | ISC-199..204 | all gui | no (last) |
 
 ## Decisions
+
+- 2026-12-20T18:50Z — **Owner decision: Rune is the plan for the GUI, replacing egui.**
+  - The owner ran the Rune build, found it looks and feels much better and smoother than egui, and ruled "Make Rune the plan". This overrides the recommendation in the next entry.
+  - The costs and open work stand: the list is in `docs/rune-comparison.md`. ISC-346 stays open.
+  - The owner approved the manifest and script changes and the `rune` and `rune-kit-core` approvals (recorded with `--offline`). serde 1.0.230 and serde_json 1.0.157 clear the advisories: cargo-deny passes in full; 668 tests, clippy and the coverage gate (96.97% lines) pass.
+  - Evidence for the lock and policy changes: `Cargo.lock` moves serde/serde_core/serde_derive 1.0.229 -> 1.0.230 and serde_json 1.0.151 -> 1.0.157; `.sscsb/policy/packages.toml` adds `rune` and `rune-kit-core`. Not yet committed: the sscsb 0.5.0 commit-msg gate blocks any newly added git-sourced dependency without reading the approvals (`new_unapproved_deps` in sscsb `src/deps.rs`). Bypassing the hook or disabling `package-trust` is not allowed, so the commit waits on the owner's choice between fixing sscsb and skipping the hook for this one commit.
+  - 2026-12-20: the owner chose to fix sscsb first (sscsb branch `fix/git-source-approval`, ISC-162 there). The fixed binary added `[approved_sources]` to `.sscsb/policy/packages.toml`, binding `rune` and `rune-kit-core` to `https://github.com/anomalyco/rune` at e3d4646fecabbf0f40554cc13dc5ba7749964a4d. With it, the commit-msg and pre-commit hooks exit 0 on the staged branch. The commit is still unmade, because signing needs the owner's 1Password approval at the Mac.
+- 2026-12-19T20:52Z — **The Rune port is complete on `feat/gui-rune`; the recommendation is to stay on egui.**
+  - Prompted by: ERR-20261220-015023-d709, the owner's request for the Rune port.
+  - ISC-346 cause: Rune asks a fully covered window for a redraw after a background font load, and that window never takes it, so the loop spins. The first monospaced text triggered it. Fix: `app::families` registers the system monospaced font before the window opens. Measured 0-2% CPU after accessibility reads, down from 101-105%. ISC-346 stays open: a window in front was not measured, and another fallback font could still trigger the Rune bug.
+  - ISC-182: formatting, clippy, 668 workspace tests, coverage, parity, TypeScript and the emoji check pass; cargo-deny passes licences, bans and sources. Its advisories fail on serde and serde_json versions the egui branch also has.
+  - ISC-182.1: screenshots of both appearances viewed. ISC-187: pages opened and the sidebar toggled by accessible name, in the background. ISC-345: no egui crate in the lockfile.
+  - Comparison and screenshots: `docs/rune-comparison.md`.
+- 2026-12-18T21:45Z — **Control Center and ADE Status ported from egui to Rune on `feat/gui-rune`, as an owner-requested trial. Uncommitted and unfinished; egui stays the shipping choice until the owner rules.**
+  - Ask (ERR-20261220-015023-d709): rebuild the whole GUI on Rune, pinned to a commit, to see what ADEB would be like on it, then compare with egui.
+  - Change: the view files, `theme.rs` and the tray now use Rune; the hand-written AppKit chrome, bundled fonts, egui goldens and `ade-core::gui::chrome` are removed; `rust-toolchain.toml` pins 1.99.1; `deny.toml` allows the Rune git source by rev.
+  - Reopened ISC-182, 182.1 and 187, whose evidence was for egui. Added ISC-345 and ISC-346.
+  - Evidence: formatting, clippy and 667 workspace tests passed before the last manifest and bundle-script edits, and have not been re-run since. cargo-deny failed on yanked serde crates and serde_json advisories that the egui branch also has, and has not been re-run. Coverage, parity and the TypeScript checks have not been run. Not all screenshots have been viewed.
+  - ISC-187: the live tree names the sidebar rows, toolbar, attention rows and fix buttons; no click flow has been driven.
+  - ISC-346 fails: about 94-107% CPU after an accessibility read of the background window. Cause not known; the trigger is in the overview body. Measurements: `docs/rune-comparison.md`.
 
 - 2026-07-12T08:49Z — **Project ISA at `<project>/ISA.md`** (not task ISA): ADE Bootstrapper is a persistent thing; this file is its system of record.
 - 2026-07-12T08:49Z — **Zero runtime dependencies.** The tool that governs supply-chain risk must itself have a null dependency surface. Bun stdlib covers everything needed (spawn, hashing via crypto, fs). Dev-dep: typescript only.

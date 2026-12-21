@@ -1,6 +1,9 @@
 [approved]
-cargo = ["ade-core", "eframe", "egui", "libfuzzer-sys", "objc2", "objc2-app-kit", "objc2-foundation", "regex", "serde", "serde_json", "sha2", "egui_kittest", "raw-window-handle", "objc2-quartz-core", "block2", "dioxus", "dioxus-desktop", "dioxus-native"]
+cargo = ["ade-core", "eframe", "egui", "libfuzzer-sys", "objc2", "objc2-app-kit", "objc2-foundation", "regex", "serde", "serde_json", "sha2", "egui_kittest", "raw-window-handle", "objc2-quartz-core", "block2", "dioxus", "dioxus-desktop", "dioxus-native", "rune", "rune-kit-core"]
 npm = ["@types/bun", "typescript"]
+
+[approved_sources]
+cargo = [{ name = "rune", git = "https://github.com/anomalyco/rune", rev = "e3d4646fecabbf0f40554cc13dc5ba7749964a4d" }, { name = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "e3d4646fecabbf0f40554cc13dc5ba7749964a4d" }]
 # sscsb approved-packages baseline.
 #
 # A dependency not in this baseline (and not already in the previous manifest

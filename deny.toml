@@ -38,7 +38,7 @@ allow = [
   "BSL-1.0",
   "CC0-1.0",
   "Unicode-3.0",
-  # Bundled default fonts (egui/epaint) ship under font licences, which are
+  # Bundled fallback fonts ship under font licences, which are
   # redistribution-friendly and do not reach the code we link.
   "OFL-1.1",
   "Ubuntu-font-1.0",
@@ -55,7 +55,12 @@ wildcards = "deny"
 yanked = "deny"
 
 [sources]
-# Nothing may come from anywhere except crates.io — no git deps, no patched
-# registries, which is the shape a supply-chain attack takes here.
+# Nothing may come from anywhere except crates.io, with ONE named exception: the
+# GUI toolkit, Rune, publishes no releases, so it is a git dependency. Cargo.toml
+# pins it to a full commit hash and Cargo.lock records the same one; any other
+# git source still fails here, as does a patched registry.
 unknown-registry = "deny"
 unknown-git = "deny"
+allow-git = ["https://github.com/anomalyco/rune"]
+# A git dependency must name an exact commit, never a branch or a tag.
+required-git-spec = "rev"

@@ -1,62 +1,45 @@
-//! The Activity scope: one card per job, newest history the engine kept.
-//! Pure view — it makes zero engine calls; expanding a log is the only thing
-//! it reports.
+//! Activity: every lifecycle job this window has seen, newest facts first, with the exact command
+//! log one press away.
 
-use crate::app::{chip, status_dot_at, Dot};
+use crate::app::{toggle_key, Model};
 use crate::overview::plural;
-use crate::theme;
+use crate::theme::{self, Palette};
+use crate::ui::{card, chip, fixed, line, para, pressable, spacer, spinner, status_dot, Dot};
 use ade_core::gui::jobs::{parse_utc_seconds, Job, JobStatus};
-use egui::{Align, CornerRadius, Layout, RichText};
+use rune::{col, row, El, ScrollSpec};
+use rune_kit_core::Kit;
 use std::collections::HashSet;
 use std::time::Duration;
 
-/// How much of a job's log the tail panel shows. The full log (bounded at
-/// `MAX_LOG_LINES` = 400 by the runner) stays in `Job.log`; the panel shows
-/// the newest slice and sticks to the bottom, so a running job reads as a
-/// live stream under the ~1.2s busy repoll.
 const LOG_TAIL_LINES: usize = 200;
+const LOG_MAX_HEIGHT: f32 = 220.0;
 
-/// The newest `LOG_TAIL_LINES` of a log — pure, so the window is testable
-/// without a UI.
+/// The end of the log, which is where the outcome is.
 fn log_tail(log: &[String]) -> &[String] {
     &log[log.len().saturating_sub(LOG_TAIL_LINES)..]
 }
 
-/// How many commands a job has executed so far: the runner logs each one as a
-/// `$ `-prefixed line before its output.
+/// Commands run: the job runner echoes each as a `$ ` line.
 fn command_count(log: &[String]) -> usize {
     log.iter().filter(|line| line.starts_with("$ ")).count()
 }
 
-/// "5s ago" / "2m ago" / "3h ago" for a job's start time, in the same coarse
-/// bucketing style as `nav.rs`'s `freshness_caption` — just-now / Ns / Nm /
-/// Nh. Past 24h a relative count stops being useful, so it falls back to a
-/// clock time instead of growing into "37h ago". That fallback is UTC, not
-/// local: the app has no timezone source without a new dependency (no
-/// chrono/time crate anywhere in this workspace — the same constraint
-/// `now_utc_seconds` was written under), and a value merely LABELED "local"
-/// while actually being UTC would be worse than an honest one.
+/// Coarse buckets for the first day, then the clock time: "31h ago" answers nothing.
 fn job_age_caption(age: Duration, epoch_seconds: u64) -> String {
     let secs = age.as_secs();
-    if secs < 5 {
-        "just now".to_string()
-    } else if secs < 60 {
-        format!("{secs}s ago")
-    } else if secs < 3600 {
-        format!("{}m ago", secs / 60)
-    } else if secs < 86_400 {
-        format!("{}h ago", secs / 3600)
-    } else {
-        let of_day = epoch_seconds % 86_400;
-        format!("{:02}:{:02} UTC", of_day / 3600, (of_day % 3600) / 60)
+    match secs {
+        0..=4 => "just now".to_string(),
+        5..=59 => format!("{secs}s ago"),
+        60..=3599 => format!("{}m ago", secs / 60),
+        3600..=86_399 => format!("{}h ago", secs / 3600),
+        _ => {
+            let of_day = epoch_seconds % 86_400;
+            format!("{:02}:{:02} UTC", of_day / 3600, (of_day % 3600) / 60)
+        }
     }
 }
 
-/// The job-card timestamp, humanized. `started_at` is the RFC3339-ish UTC
-/// string the runner writes (`JobRunner::now`); anything that doesn't parse
-/// as that exact shape (an old build's format, hand-edited state) is shown
-/// verbatim rather than hidden behind a parse failure — a raw string a human
-/// can still read beats a silently blank timestamp.
+/// A stamp that does not parse is shown as it is, never guessed at.
 fn started_at_caption(started_at: &str) -> String {
     let Some(epoch_seconds) = parse_utc_seconds(started_at) else {
         return started_at.to_string();
@@ -65,292 +48,143 @@ fn started_at_caption(started_at: &str) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let age = Duration::from_secs(now.saturating_sub(epoch_seconds));
-    job_age_caption(age, epoch_seconds)
+    job_age_caption(
+        Duration::from_secs(now.saturating_sub(epoch_seconds)),
+        epoch_seconds,
+    )
 }
 
-/// What the owner did in the Activity list.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ActivityEvent {
-    /// Expand or collapse this job's log.
-    ToggleLog(String),
-}
-
-pub(crate) fn activity_view(
-    ui: &mut egui::Ui,
-    p: &theme::Palette,
-    jobs: &[Job],
-    expanded_jobs: &HashSet<String>,
-) -> Option<ActivityEvent> {
+pub fn activity_view(p: &Palette, k: &Kit, jobs: &[Job], expanded: &HashSet<String>) -> El {
     if jobs.is_empty() {
-        ui.label(
-            RichText::new("No jobs yet — install/update/uninstall actions appear here.")
-                .color(p.muted),
+        return para(
+            "No jobs yet — install/update/uninstall actions appear here.",
+            theme::regular(theme::SIZE_BODY),
+            p.muted,
         );
-        return None;
     }
-    let mut event = None;
-    for job in jobs {
-        if let Some(found) = job_card(ui, p, job, expanded_jobs) {
-            event = Some(found);
-        }
-        ui.add_space(theme::Space::S8.px());
-    }
-    event
+    col().w_full().gap(theme::S8).children(
+        jobs.iter()
+            .map(|job| job_card(p, k, job, expanded.contains(&format!("job-{}", job.id)))),
+    )
 }
 
-fn job_card(
-    ui: &mut egui::Ui,
-    p: &theme::Palette,
-    job: &Job,
-    expanded_jobs: &HashSet<String>,
-) -> Option<ActivityEvent> {
-    let mut event = None;
-    // The system card (ISC-311): rim light + S12 breathing room. Only a
-    // FAILED job carries the error tint — ok stays silent (no green wall)
-    // and running stays neutral (a transient state shouldn't flash an
-    // amber surface at the reader on every poll).
-    let dark_mode = ui.visuals().dark_mode;
-    let tint = matches!(job.status, JobStatus::Error).then_some(p.tint_err);
-    theme::elevated_card(ui, p, dark_mode, tint, theme::Space::S12, |ui| {
-        ui.horizontal(|ui| {
-            let dot = match job.status {
-                JobStatus::Ok => Dot::Ok,
-                JobStatus::Error => Dot::Err,
-                JobStatus::Running => Dot::Warn,
-            };
-            // Optical anchor, same as the Overview coverage rows: a mark at
-            // galley center reads ~1.5px high of the text's ink mass
-            // (measured -1.0..-1.5px on this very golden before this fix).
-            // Half the body-size descent drops it onto the ink.
-            let (slot, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-            let mark = egui::Rect::from_center_size(
-                egui::pos2(slot.center().x, slot.center().y + 1.5),
-                egui::Vec2::splat(12.0),
-            );
-            status_dot_at(ui, mark, dot, p);
-            ui.label(RichText::new(&job.capability_id).font(theme::medium(theme::SIZE_BODY)));
-            ui.label(
-                RichText::new(&job.action)
-                    .color(p.muted)
-                    .size(theme::SIZE_CAPTION),
-            );
-            match job.status {
-                JobStatus::Running => {
-                    ui.add(egui::Spinner::new().size(theme::SIZE_BODY).color(p.muted));
-                    ui.label(
-                        RichText::new("running")
-                            .color(p.warn)
-                            .size(theme::SIZE_CAPTION),
-                    );
-                }
-                JobStatus::Ok => chip(ui, "ok", p.ok),
-                JobStatus::Error => chip(
-                    ui,
-                    &format!("error (exit {})", job.exit_code.unwrap_or(-1)),
-                    p.err,
-                ),
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(started_at_caption(&job.started_at))
-                        .color(p.faint_text)
-                        .size(theme::SIZE_CAPTION),
-                );
-            });
-        });
-        let key = format!("job-{}", job.id);
-        let expanded = expanded_jobs.contains(&key);
-        // Words, not glyphs: the "+"/"−" prefixes were text characters
-        // doing icon work.
-        let toggle_text = format!(
-            "{} log ({} lines)",
-            if expanded { "Hide" } else { "Show" },
-            job.log.len()
-        );
-        let response = ui.selectable_label(
-            false,
-            RichText::new(toggle_text)
-                .color(p.muted)
-                .size(theme::SIZE_CAPTION),
-        );
-        let ax = format!("Log {}", job.id);
-        response.clone().widget_info(move || {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, ax.clone())
-        });
-        if response.clicked() {
-            event = Some(ActivityEvent::ToggleLog(job.id.clone()));
+fn job_card(p: &Palette, k: &Kit, job: &Job, expanded: bool) -> El {
+    // Only a failure is tinted: success stays quiet, and a running job does not flash at you.
+    let (dot, tint) = match job.status {
+        JobStatus::Ok => (Dot::Ok, None),
+        JobStatus::Running => (Dot::Warn, None),
+        JobStatus::Error => (Dot::Err, Some(p.tint_err)),
+    };
+    let status = match job.status {
+        JobStatus::Running => row()
+            .gap(theme::S6)
+            .items_center()
+            .child(spinner(k, theme::SIZE_BODY, p.muted))
+            .child(fixed(
+                "running",
+                theme::regular(theme::SIZE_CAPTION),
+                p.warn,
+            )),
+        JobStatus::Ok => chip("ok", p.ok),
+        JobStatus::Error => chip(
+            &format!("error (exit {})", job.exit_code.unwrap_or(-1)),
+            p.err,
+        ),
+    };
+    let head = row()
+        .w_full()
+        .gap(theme::S8)
+        .items_center()
+        .child(status_dot(p, dot))
+        .child(line(
+            &job.capability_id,
+            theme::semibold(theme::SIZE_BODY),
+            p.text,
+        ))
+        .child(fixed(
+            &job.action,
+            theme::regular(theme::SIZE_CAPTION),
+            p.muted,
+        ))
+        .child(status)
+        .child(spacer())
+        .child(fixed(
+            started_at_caption(&job.started_at),
+            theme::regular(theme::SIZE_CAPTION),
+            p.faint_text,
+        ));
+    let key = format!("job-{}", job.id);
+    let words = format!(
+        "{} log ({} lines)",
+        if expanded { "Hide" } else { "Show" },
+        job.log.len()
+    );
+    let toggle = row()
+        .px(theme::S4)
+        .py(theme::S2)
+        .self_start()
+        .hover_fill(p.row_hover)
+        .child(fixed(words, theme::regular(theme::SIZE_CAPTION), p.muted));
+    let toggle = pressable(
+        toggle,
+        p,
+        &format!("Log {}", job.id),
+        theme::RADIUS_CONTROL,
+        true,
+        move |m: &mut Model, _| {
+            toggle_key(&mut m.local.expanded_jobs, key.clone());
+        },
+    )
+    .expanded(expanded);
+    let mut card = card(p, tint, theme::S12)
+        .gap(theme::S6)
+        .child(head)
+        .child(toggle);
+    if expanded {
+        card = card.child(log_panel(p, k, job));
+    }
+    card
+}
+
+/// The command log, verbatim, on a sunken surface.
+fn log_panel(p: &Palette, k: &Kit, job: &Job) -> El {
+    let header = if job.status == JobStatus::Running {
+        spinner(k, theme::SIZE_CAPTION, p.muted)
+    } else {
+        let commands = command_count(&job.log);
+        let mut words = format!("{commands} {}", plural(commands, "command", "commands"));
+        // No recorded exit code means none is stated.
+        if let Some(code) = job.exit_code {
+            words.push_str(&format!(" · exit {code}"));
         }
-        if expanded {
-            // The command log, verbatim, on an ink surface: every command
-            // a job ran is one expand away — trust through transparency.
-            // Deliberately NOT `elevated_card` (the ISC-311 exception
-            // rule): this is a SUNKEN inset panel inside a card — the
-            // code-panel idiom — not an elevated surface; a rim light
-            // and shadow here would invert its depth.
-            egui::Frame::new()
-                .fill(p.inset)
-                .corner_radius(CornerRadius::same(theme::RADIUS_CONTAINER))
-                .inner_margin(theme::margin(theme::Space::S8, theme::Space::S8))
-                .show(ui, |ui| {
-                    // The panel is an inset surface spanning the card, not
-                    // a sticker hugging the longest log line.
-                    ui.set_width(ui.available_width());
-                    match job.status {
-                        JobStatus::Running => {
-                            // Still streaming: the header fact that exists
-                            // is "in flight", not a final count.
-                            ui.add(
-                                egui::Spinner::new()
-                                    .size(theme::SIZE_CAPTION)
-                                    .color(p.muted),
-                            );
-                        }
-                        _ => {
-                            let commands = command_count(&job.log);
-                            let mut header =
-                                format!("{commands} {}", plural(commands, "command", "commands"));
-                            // A job with no recorded exit code states no
-                            // exit code — absent, never invented.
-                            if let Some(code) = job.exit_code {
-                                header.push_str(&format!(" · exit {code}"));
-                            }
-                            ui.label(
-                                RichText::new(header)
-                                    .color(p.muted)
-                                    .size(theme::SIZE_CAPTION),
-                            );
-                        }
-                    }
-                    egui::ScrollArea::vertical()
-                        .id_salt(&key)
-                        .max_height(220.0)
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(log_tail(&job.log).join("\n"))
-                                    .monospace()
-                                    .size(theme::SIZE_CAPTION),
-                            );
-                        });
-                });
-        }
-    });
-    event
+        fixed(words, theme::regular(theme::SIZE_CAPTION), p.muted)
+    };
+    let log = para(
+        log_tail(&job.log).join("\n"),
+        theme::mono(theme::SIZE_CAPTION),
+        p.text,
+    )
+    .selectable(true);
+    col()
+        .w_full()
+        .padding(theme::S8)
+        .gap(theme::S4)
+        .radius(theme::RADIUS_CONTAINER)
+        .fill(p.inset)
+        .child(header)
+        .child(
+            col()
+                .key(format!("log-{}", job.id))
+                .w_full()
+                .max_h(LOG_MAX_HEIGHT)
+                .scroll(ScrollSpec::stick_bottom())
+                .child(log),
+        )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testkit::harness_themed;
-    use egui_kittest::kittest::Queryable;
-
-    fn job(id: &str, capability: &str, action: &str, status: JobStatus) -> Job {
-        Job {
-            id: id.to_string(),
-            capability_id: capability.to_string(),
-            action: action.to_string(),
-            status,
-            // Fixed and safely >24h in the past relative to any real test
-            // run — `started_at_caption` falls back to a UTC clock time past
-            // 24h, so this fixture renders the SAME caption ("09:30 UTC")
-            // regardless of when `cargo test` actually executes. A
-            // near-"now" fixture would drift between the Ns/Nm/Nh buckets
-            // run to run and make the snapshot flaky.
-            started_at: "2026-01-15T09:30:00Z".to_string(),
-            finished_at: (status != JobStatus::Running).then(|| "2026-07-31T18:02:40Z".to_string()),
-            exit_code: match status {
-                JobStatus::Ok => Some(0),
-                JobStatus::Error => Some(1),
-                JobStatus::Running => None,
-            },
-            log: vec![
-                "$ brew install trufflehog".to_string(),
-                "==> Downloading …".to_string(),
-            ],
-        }
-    }
-
-    fn paint(
-        dark: bool,
-        expanded: HashSet<String>,
-        sink: std::sync::Arc<std::sync::Mutex<Vec<ActivityEvent>>>,
-    ) -> impl FnMut(&mut egui::Ui) + 'static {
-        let jobs = vec![
-            job("job-3", "trufflehog", "install", JobStatus::Running),
-            job("job-2", "gitleaks", "update", JobStatus::Ok),
-            job("job-1", "nono", "install", JobStatus::Error),
-        ];
-        move |ui| {
-            let p = crate::theme::palette(dark);
-            if let Some(event) = activity_view(ui, &p, &jobs, &expanded) {
-                sink.lock().expect("sink").push(event);
-            }
-        }
-    }
-
-    /// Running, succeeded and failed cards side by side, one log expanded —
-    /// through the same function the app calls.
-    #[test]
-    fn snapshot_the_activity_list_with_an_expanded_log() {
-        let sink = std::sync::Arc::default();
-        let expanded: HashSet<String> = ["job-job-2".to_string()].into();
-        let mut h = harness_themed(egui::vec2(700.0, 420.0), true, paint(true, expanded, sink));
-        h.snapshot("activity");
-    }
-
-    /// The same list in LIGHT — first light golden for this screen; the
-    /// error tint, chips, and inset log all resolve through the token layer.
-    #[test]
-    fn snapshot_the_activity_list_light() {
-        let sink = std::sync::Arc::default();
-        let expanded: HashSet<String> = ["job-job-2".to_string()].into();
-        let mut h = harness_themed(
-            egui::vec2(700.0, 420.0),
-            false,
-            paint(false, expanded, sink),
-        );
-        h.snapshot("activity_light");
-    }
-
-    /// The log tail as a trust surface: a RUNNING job streams under a spinner
-    /// with no final facts claimed, and a FAILED one states its command count
-    /// and exit code over the verbatim output.
-    #[test]
-    fn snapshot_the_log_tail_for_a_running_and_a_failed_job() {
-        let mut running = job("job-9", "trufflehog", "install", JobStatus::Running);
-        running.log = vec![
-            "$ brew install trufflehog".to_string(),
-            "==> Downloading https://ghcr.io/v2/homebrew/core/trufflehog/manifests/3.96.0"
-                .to_string(),
-            "==> Fetching trufflehog".to_string(),
-            "==> Downloading https://ghcr.io/v2/homebrew/core/trufflehog/blobs/sha256:8c2b"
-                .to_string(),
-        ];
-        let mut failed = job("job-8", "openwiki", "install", JobStatus::Error);
-        failed.log = vec![
-            "$ npm install -g openwiki".to_string(),
-            "npm ERR! code E403".to_string(),
-            "npm ERR! 403 403 Forbidden - GET https://registry.npmjs.org/openwiki".to_string(),
-            "npm ERR! 403 In most cases, you or one of your dependencies are".to_string(),
-            "npm ERR! 403 requesting a package version that is forbidden.".to_string(),
-        ];
-        let jobs = vec![running, failed];
-        let expanded: HashSet<String> = ["job-job-9".to_string(), "job-job-8".to_string()].into();
-        let sink: std::sync::Arc<std::sync::Mutex<Vec<ActivityEvent>>> = Default::default();
-        let mut h = harness_themed(egui::vec2(700.0, 560.0), true, move |ui| {
-            let p = crate::theme::palette(true);
-            if let Some(event) = activity_view(ui, &p, &jobs, &expanded) {
-                sink.lock().expect("sink").push(event);
-            }
-        });
-        // The finished job's header states its real facts…
-        assert!(h.query_by_label("1 command · exit 1").is_some());
-        // …and the running job claims none (a finished-looking header for it
-        // would read "1 command", exit code being honestly absent).
-        assert!(h.query_by_label("1 command").is_none());
-        h.snapshot("activity_log_tail");
-    }
 
     /// The tail window is pure and bounded: the newest 200 lines, everything
     /// when shorter, and the command count reads only the runner's own
@@ -415,24 +249,6 @@ mod tests {
             started_at_caption("not a timestamp"),
             "not a timestamp",
             "unparseable input is shown verbatim, never hidden"
-        );
-    }
-
-    #[test]
-    fn expanding_a_log_is_reported_not_applied() {
-        let seen: std::sync::Arc<std::sync::Mutex<Vec<ActivityEvent>>> = Default::default();
-        let sink = std::sync::Arc::clone(&seen);
-        let mut h = harness_themed(
-            egui::vec2(700.0, 420.0),
-            true,
-            paint(true, HashSet::new(), sink),
-        );
-        assert!(h.query_by_label("Log job-2").is_some());
-        h.get_by_label("Log job-2").click();
-        h.run_steps(2);
-        assert_eq!(
-            seen.lock().expect("sink").clone(),
-            vec![ActivityEvent::ToggleLog("job-2".to_string())]
         );
     }
 }

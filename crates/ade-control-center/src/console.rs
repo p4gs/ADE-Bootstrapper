@@ -1,235 +1,206 @@
-//! The console drawer — Homebrew.app's bottom pane. Renders
-//! `ade_core::gui::views::ConsoleModel`: one tab per recent job with a status
-//! dot and a monospace command label, Copy on the right, a collapse chevron,
-//! and the active job's log in a sunken monospace area.
+//! The console drawer: recent jobs as tabs over the active one's live log.
 
-use crate::app::ax_ghost_button;
-use crate::icons;
-use crate::provider_list::tone_pair;
-use crate::theme;
+use crate::app::Model;
+use crate::icons::icon;
+use crate::theme::{self, Palette};
+use crate::ui::{fixed, ghost, para, pressable, spacer, tone_pair};
 use ade_core::gui::views::{ConsoleModel, ConsoleTab, Icon};
-use egui::{Align, CornerRadius, FontId, Layout, RichText, Sense};
+use rune::{col, el, row, Align, El, ScrollSpec, Side};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ConsoleEvent {
-    SelectTab(String),
-    Copy,
-    Collapse,
-}
+pub const CONSOLE_HEIGHT: f32 = 200.0;
+const MORE: &str = "More console tabs";
+/// The advance of one 11pt monospaced character, rounded up.
+const MONO_ADVANCE: f32 = 6.9;
+/// Room kept for the status text, Copy and the hide button.
+const ACTIONS_WIDTH: f32 = 210.0;
 
-pub(crate) const CONSOLE_HEIGHT: f32 = 200.0;
-
-pub(crate) fn console(
-    ui: &mut egui::Ui,
-    p: &theme::Palette,
+pub fn console(
+    p: &Palette,
     model: &ConsoleModel,
-) -> Option<ConsoleEvent> {
-    let mut event = None;
-    // The right cluster (status, Copy, hide) is placed FIRST, from the right
-    // edge, and the tabs get whatever width remains in a clipped horizontal
-    // scroll. Laid out the other way round, eight tabs pushed Copy and the
-    // chevron clean off the window (found by the stress harness, ISC-28).
-    ui.horizontal(|ui| {
-        ui.set_width(ui.available_width());
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = theme::Space::S6.px();
-            if icon_button(ui, p, Icon::ChevronRight, "Hide console").clicked() {
-                event = Some(ConsoleEvent::Collapse);
-            }
-            if ax_ghost_button(ui, "Copy", "Copy console log", p.muted).clicked() {
-                event = Some(ConsoleEvent::Copy);
-            }
-            let (_, ink) = tone_pair(p, model.status_tone);
-            ui.label(
-                RichText::new(&model.status)
-                    .color(ink)
-                    .size(theme::SIZE_CAPTION),
-            );
-            ui.add_space(theme::Space::S8.px());
-            let tabs_width = ui.available_width().max(0.0);
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = theme::Space::S6.px();
-                let (shown, hidden) = tabs_that_fit(ui, &model.tabs, tabs_width);
-                for tab in shown {
-                    if console_tab(ui, p, tab).clicked() && !tab.active {
-                        event = Some(ConsoleEvent::SelectTab(tab.job_id.clone()));
-                    }
-                }
-                if !hidden.is_empty() {
-                    let more = ax_ghost_button(
-                        ui,
-                        &format!("+{}", hidden.len()),
-                        "More console tabs",
-                        p.muted,
-                    );
-                    egui::Popup::menu(&more).show(|ui| {
-                        for tab in hidden {
-                            if ui
-                                .selectable_label(
-                                    tab.active,
-                                    RichText::new(&tab.label)
-                                        .font(FontId::monospace(theme::SIZE_CAPTION)),
-                                )
-                                .clicked()
-                            {
-                                event = Some(ConsoleEvent::SelectTab(tab.job_id.clone()));
-                            }
-                        }
-                    });
-                }
-            });
-        });
-    });
-    ui.add_space(theme::Space::S6.px());
-    egui::Frame::new()
-        .fill(p.inset)
-        .corner_radius(CornerRadius::same(theme::RADIUS_CONTROL))
-        .inner_margin(theme::margin(theme::Space::S12, theme::Space::S8))
-        .show(ui, |ui| {
-            ui.set_min_size(ui.available_size());
-            egui::ScrollArea::vertical()
-                .id_salt("console")
-                .auto_shrink([false, false])
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    if model.lines.is_empty() {
-                        ui.label(
-                            RichText::new("No output yet.")
-                                .color(p.faint_text)
-                                .font(FontId::monospace(theme::SIZE_CAPTION)),
-                        );
-                    }
-                    for line in &model.lines {
-                        ui.label(
-                            RichText::new(line)
-                                .color(p.text)
-                                .font(FontId::monospace(theme::SIZE_CAPTION)),
-                        );
-                    }
-                });
-        });
-    event
+    width: f32,
+    menu_open: bool,
+    layer: &mut Vec<El>,
+) -> El {
+    let (shown, hidden) = tabs_that_fit(&model.tabs, width - ACTIONS_WIDTH);
+    let mut bar = row()
+        .w_full()
+        .gap(theme::S6)
+        .items_center()
+        .children(shown.iter().map(|tab| console_tab(p, tab)));
+    if !hidden.is_empty() {
+        bar = bar.child(
+            ghost(
+                p,
+                &format!("+{}", hidden.len()),
+                MORE,
+                p.muted,
+                true,
+                |m, _| {
+                    m.local.console_menu = !m.local.console_menu;
+                },
+            )
+            .expanded(menu_open),
+        );
+        if menu_open {
+            overflow_menu(p, &hidden, layer);
+        }
+    }
+    let log = model.lines.join("\n");
+    let bar = bar
+        .child(spacer())
+        .child(fixed(
+            &model.status,
+            theme::regular(theme::SIZE_CAPTION),
+            tone_pair(p, model.status_tone).1,
+        ))
+        .child(ghost(p, "Copy", "Copy console log", p.muted, true, {
+            let log = log.clone();
+            move |_, tx| tx.copy(log.clone())
+        }))
+        .child(pressable(
+            row()
+                .size(24.0, 24.0)
+                .items_center()
+                .justify_center()
+                .hover_fill(p.row_hover)
+                .child(icon(Icon::ChevronRight, 14.0, p.muted)),
+            p,
+            "Hide console",
+            theme::RADIUS_CONTROL,
+            true,
+            |m, _| m.local.console_hidden = true,
+        ));
+    let mono = theme::mono(theme::SIZE_CAPTION);
+    let lines = if model.lines.is_empty() {
+        para("No output yet.", mono, p.faint_text)
+    } else {
+        para(log, mono, p.text).selectable(true)
+    };
+    col()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .px(theme::S12)
+        .py(theme::S8)
+        .gap(theme::S6)
+        .child(bar)
+        .child(
+            col()
+                .key("console-log")
+                .role("log")
+                .label("Console log")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .px(theme::S12)
+                .py(theme::S8)
+                .radius(theme::RADIUS_CONTROL)
+                .fill(p.inset)
+                .scroll(ScrollSpec::stick_bottom())
+                .child(lines),
+        )
 }
 
-/// Which tabs fit in `width` (newest first, in order), and which fold into
-/// the "+N" menu. The active tab always stays on the strip: when it would
-/// fold, it takes the last visible slot instead. Nothing here scrolls —
-/// a hidden-scrollbar strip has no affordance, and its off-screen tabs are
-/// exactly the overflow the sweep's invariant flags.
-fn tabs_that_fit<'a>(
-    ui: &egui::Ui,
-    tabs: &'a [ConsoleTab],
-    width: f32,
-) -> (Vec<&'a ConsoleTab>, Vec<&'a ConsoleTab>) {
-    let gap = theme::Space::S6.px();
-    let more_reserve = 40.0;
-    let widths: Vec<f32> = tabs.iter().map(|t| tab_width(ui, t)).collect();
+fn tab_width(tab: &ConsoleTab) -> f32 {
+    tab.label.chars().count() as f32 * MONO_ADVANCE + 6.0 + 2.0 * theme::S8 + theme::S6
+}
+
+/// Splits the tabs into those that fit and those behind "+N". The active tab is always shown.
+fn tabs_that_fit(tabs: &[ConsoleTab], width: f32) -> (Vec<&ConsoleTab>, Vec<&ConsoleTab>) {
+    let more = 40.0;
     let mut used = 0.0;
     let mut cut = tabs.len();
-    for (i, w) in widths.iter().enumerate() {
-        let need = used
-            + w
-            + if i + 1 < tabs.len() {
-                gap + more_reserve
-            } else {
-                0.0
-            };
-        if need > width && i > 0 {
+    for (i, tab) in tabs.iter().enumerate() {
+        let reserve = if i + 1 < tabs.len() {
+            theme::S6 + more
+        } else {
+            0.0
+        };
+        if i > 0 && used + tab_width(tab) + reserve > width {
             cut = i;
             break;
         }
-        used += w + gap;
+        used += tab_width(tab) + theme::S6;
     }
     let mut shown: Vec<&ConsoleTab> = tabs[..cut].iter().collect();
     let mut hidden: Vec<&ConsoleTab> = tabs[cut..].iter().collect();
-    if let Some(pos) = hidden.iter().position(|t| t.active) {
-        let active = hidden.remove(pos);
-        if let Some(last) = shown.pop() {
-            hidden.insert(0, last);
-        }
+    if let Some(at) = hidden.iter().position(|tab| tab.active) {
+        let active = hidden.remove(at);
+        hidden.splice(0..0, shown.pop());
         shown.push(active);
     }
     (shown, hidden)
 }
 
-fn tab_width(ui: &egui::Ui, tab: &ConsoleTab) -> f32 {
-    let galley = ui.painter().layout_no_wrap(
-        tab.label.clone(),
-        FontId::monospace(theme::SIZE_CAPTION),
-        egui::Color32::WHITE,
-    );
-    galley.size().x + 6.0 + theme::Space::S8.px() * 2.0 + theme::Space::S6.px()
+fn select(p: &Palette, e: El, tab: &ConsoleTab) -> El {
+    let id = tab.job_id.clone();
+    pressable(
+        e,
+        p,
+        &format!("Console tab {}", tab.label),
+        theme::RADIUS_CONTROL,
+        true,
+        move |m: &mut Model, _| {
+            m.local.console_tab = Some(id.clone());
+            m.local.console_menu = false;
+        },
+    )
+    // Two runs of one job share a label, so the key carries the job.
+    .key(format!("console-tab-{}", tab.job_id))
 }
 
-/// A tab: status dot + monospace label in a pill; the active tab is filled.
-fn console_tab(ui: &mut egui::Ui, p: &theme::Palette, tab: &ConsoleTab) -> egui::Response {
-    let font = FontId::monospace(theme::SIZE_CAPTION);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(tab.label.clone(), font.clone(), p.text);
-    let dot = 6.0;
-    let pad = theme::Space::S8.px();
-    let size = egui::vec2(
-        galley.size().x + dot + pad * 2.0 + theme::Space::S6.px(),
-        galley.size().y + theme::Space::S6.px(),
-    );
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let ax = format!("Console tab {}", tab.label);
-    let active = tab.active;
-    response.widget_info(move || {
-        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, ax.clone())
-    });
+fn console_tab(p: &Palette, tab: &ConsoleTab) -> El {
     let (fill, ink) = tone_pair(p, tab.tone);
-    if tab.active {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(theme::RADIUS_CONTROL), fill);
-    } else if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(theme::RADIUS_CONTROL), p.row_hover);
-    }
-    ui.painter().circle_filled(
-        egui::pos2(rect.left() + pad + dot * 0.5, rect.center().y),
-        dot * 0.5,
-        ink,
-    );
-    let text_color = if tab.active { p.text } else { p.muted };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(tab.label.clone(), font, text_color);
-    ui.painter().galley(
-        egui::pos2(
-            rect.left() + pad + dot + theme::Space::S6.px(),
-            rect.center().y - galley.size().y * 0.5,
-        ),
-        galley,
-        text_color,
-    );
-    response
+    let e = row()
+        .px(theme::S8)
+        .py(theme::S4)
+        .gap(theme::S6)
+        .items_center()
+        .child(el().size(6.0, 6.0).radius(3.0).fill(ink))
+        .child(fixed(
+            &tab.label,
+            theme::mono(theme::SIZE_CAPTION),
+            if tab.active { p.text } else { p.muted },
+        ));
+    let e = if tab.active {
+        e.fill(fill)
+    } else {
+        e.hover_fill(p.row_hover)
+    };
+    select(p, e, tab).role("tab").a11y_selected(tab.active)
 }
 
-/// A bare icon button (the toolbar idiom): glyph only, hover wash, AX label.
-pub(crate) fn icon_button(
-    ui: &mut egui::Ui,
-    p: &theme::Palette,
-    icon: Icon,
-    ax_label: &str,
-) -> egui::Response {
-    let side = 24.0;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(side, side), Sense::click());
-    let label = ax_label.to_string();
-    response.widget_info(move || {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.clone())
-    });
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(theme::RADIUS_CONTROL), p.row_hover);
-    }
-    let galley = ui.painter().layout_no_wrap(
-        icons::glyph(icon).to_string(),
-        theme::icon_font(14.0),
-        p.muted,
+fn overflow_menu(p: &Palette, hidden: &[&ConsoleTab], layer: &mut Vec<El>) {
+    let close = |m: &mut Model| m.local.console_menu = false;
+    layer.push(
+        el().key("console-menu-scrim")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .a11y_hidden()
+            .anchored_backdrop(MORE)
+            .on_press(close),
     );
-    ui.painter()
-        .galley(rect.center() - galley.size() * 0.5, galley, p.muted);
-    response
+    let items = hidden.iter().map(|tab| {
+        let e = row()
+            .px(theme::S8)
+            .py(theme::S4)
+            .hover_fill(p.row_hover)
+            .child(fixed(&tab.label, theme::mono(theme::SIZE_CAPTION), p.text));
+        select(p, e, tab).role("menuitem")
+    });
+    layer.push(
+        col()
+            .key("console-menu")
+            .role("menu")
+            .label(MORE)
+            .anchored(MORE, Side::Top, Align::Start, theme::S4)
+            .padding(theme::S4)
+            .radius(theme::RADIUS_POPOVER)
+            .fill(p.panel)
+            .border(1.0, p.line)
+            .box_shadow(theme::modal_shadows(p.dark)[0])
+            .on_escape(move |m: &mut Model, _| close(m))
+            .children(items),
+    );
 }

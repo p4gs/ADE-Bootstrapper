@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Package the two Rust release binaries into macOS app bundles (ISC-188).
-#   ADE Control Center.app  — regular window app (egui/eframe)
+#   ADE Control Center.app  — regular window app (Rune)
 #   ADE Status.app          — LSUIElement menu-bar helper
 # Executable names are space-free (Pulse lesson: spaces propagate into launchd
 # ProgramArguments and pkill patterns); display names carry the spaces.
@@ -8,10 +8,13 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUNDLES_DIR="$REPO_ROOT/bundles"
-TARGET_DIR="$REPO_ROOT/target/release"
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/release"
 
 echo "==> cargo build --release"
-cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml"
+cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml" -p ade -p ade-control-center
+# On its own: built beside the Control Center, the helper would inherit every Rune
+# feature that app turns on and nearly double in size.
+cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml" -p ade-status
 
 make_bundle() {
   local display_name="$1" bin_name="$2" bundle_id="$3" ui_element="$4"

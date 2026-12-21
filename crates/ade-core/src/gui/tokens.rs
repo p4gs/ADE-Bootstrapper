@@ -31,7 +31,7 @@
 //!   stated as such rather than passed off as cosmic's.
 //!
 //! `theme.rs` in `ade-control-center` is the ONLY sanctioned resolution layer
-//! from these tokens to `egui::Color32` — the ISC-304 grep gate holds every
+//! from these tokens to `rune::Color` — the ISC-304 grep gate holds every
 //! other file to zero raw color constructors.
 
 /// Light or dark appearance. The token layer is appearance-keyed so the
