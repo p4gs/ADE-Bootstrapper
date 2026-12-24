@@ -12,6 +12,12 @@ version = "0.2.0"
 edition = "2021"
 license = "MIT"
 
+# Rune has no releases, so both crates are pinned to one commit. They must
+# always share the same URL and rev: two revs would link two runtimes.
+[workspace.dependencies]
+rune = { version = "=0.0.1", git = "https://github.com/anomalyco/rune", rev = "e3d4646fecabbf0f40554cc13dc5ba7749964a4d", default-features = false }
+rune-kit-core = { version = "=0.0.1", git = "https://github.com/anomalyco/rune", rev = "e3d4646fecabbf0f40554cc13dc5ba7749964a4d", default-features = false }
+
 [profile.release]
 opt-level = 2
 lto = "thin"

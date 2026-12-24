@@ -19,7 +19,7 @@ Read in this order and stop as soon as you have what you need:
 
 - `crates/` is the **v0.2 Rust implementation** and the shipping artifact:
   `ade-core` (engine: modules, lockfile, audit, managed blocks, harness translation),
-  `ade` (CLI), `ade-control-center` + `ade-status` (native egui macOS apps).
+  `ade` (CLI), `ade-control-center` + `ade-status` (native Rune macOS apps).
 - `src/` and `tests/*.test.ts` are the **v0.1 TypeScript tree, retained as the executable
   oracle**. `scripts/parity-check.sh` bootstraps a repo with each implementation and
   diffs the trees; parity must hold. Rust modules carry `port of src/modules/<x>.ts`

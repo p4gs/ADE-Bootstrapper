@@ -1,216 +1,116 @@
-//! A capability group page in the reference apps' three-pane shape: the
-//! provider list in the middle, the inspector on the right, and the console
-//! drawer along the bottom. Composes `provider_list`, `inspector` and
-//! `console`, each of which renders a core view model; this file only decides
-//! where the panes go and turns their events into engine commands.
-//!
-//! The panes are explicit rects carved out of the page, not nested egui
-//! panels: a `Panel` shown inside another panel's `Ui` does not shrink that
-//! `Ui`'s width for what follows it, which is exactly how the first render
-//! put list rows underneath the inspector.
+//! One capability's page: its providers on the left, the selected one's inspector on the right,
+//! and the console drawer below both while there is a job to show.
 
-use crate::app::{EngineCmd, LocalState};
-use crate::capability_page::{insights_block, stats_strip, CapabilityPageEvent};
-use crate::console::{console, ConsoleEvent, CONSOLE_HEIGHT};
-use crate::data::Shared;
+use crate::app::Model;
+use crate::capability_page::{insights_block, stats_strip};
+use crate::console::{console, CONSOLE_HEIGHT};
 use crate::inspector::inspector;
-use crate::provider_list::{provider_list, ProviderListEvent};
-use crate::theme;
+use crate::provider_list::provider_list;
+use crate::theme::{self, Palette};
+use crate::ui::{fixed, hairline};
 use ade_core::gui::insights::Insight;
-use ade_core::gui::inventory::{CapabilityGroup, LifecycleAction};
+use ade_core::gui::inventory::CapabilityGroup;
 use ade_core::gui::verdict::HealthVerdict;
-use ade_core::gui::views::{console_model, inspector_model, provider_list_model, ProviderAction};
-use egui::{pos2, Rect, RichText, Sense, UiBuilder};
-use std::collections::HashSet;
+use ade_core::gui::views::{console_model, inspector_model, provider_list_model};
+use rune::{col, el, row, El};
+use rune_kit_core::Kit;
 
-/// The inspector takes a share of the content width, bounded so it neither
-/// starves the list on a small window nor sprawls on a wide one.
-pub(crate) const INSPECTOR_MIN_WIDTH: f32 = 300.0;
-pub(crate) const INSPECTOR_MAX_WIDTH: f32 = 380.0;
-pub(crate) const INSPECTOR_SHARE: f32 = 0.42;
-
-pub(crate) fn inspector_width(content_width: f32) -> f32 {
-    (content_width * INSPECTOR_SHARE).clamp(INSPECTOR_MIN_WIDTH, INSPECTOR_MAX_WIDTH)
+pub fn inspector_width(content_width: f32) -> f32 {
+    (content_width * 0.42).clamp(300.0, 380.0)
 }
 
-/// The drawer's full height on a tall page, but never more than ~38% of
-/// the page: at the 560pt minimum window a fixed 200pt drawer left the
-/// list one half-clipped row and the inspector its title alone.
-pub(crate) fn console_height(page_height: f32) -> f32 {
+pub fn console_height(page_height: f32) -> f32 {
     CONSOLE_HEIGHT.min(page_height * 0.38).max(120.0)
 }
 
-pub(crate) fn group_page(
-    ui: &mut egui::Ui,
-    p: &theme::Palette,
-    snapshot: &Shared,
-    local: &mut LocalState,
+pub fn group_page(
+    p: &Palette,
+    k: &Kit,
+    m: &Model,
+    (width, height): (f32, f32),
     group: &CapabilityGroup,
     verdict: &HealthVerdict,
-    busy: &HashSet<String>,
-) -> Vec<EngineCmd> {
-    let mut cmds = Vec::new();
-
-    // The selection must belong to THIS group; otherwise the first provider
-    // is shown, so the inspector is never empty while the list has rows.
-    let in_group: Vec<&str> = snapshot
+    layer: &mut Vec<El>,
+) -> El {
+    let (s, local) = (&m.snapshot, &m.local);
+    // The selection must belong to this group; otherwise the first provider is shown, so the
+    // inspector is never empty while the list has rows.
+    let mut in_group = s
         .capabilities
         .iter()
-        .filter(|cap| cap.capability == group.id)
-        .map(|cap| cap.id.as_str())
-        .collect();
-    let selected: Option<String> = local
-        .selected_provider
-        .as_deref()
-        .filter(|id| in_group.contains(id))
-        .or(in_group.first().copied())
-        .map(str::to_string);
-
+        .filter(|cap| cap.capability == group.id);
+    let selected = in_group
+        .clone()
+        .find(|cap| local.selected_provider.as_deref() == Some(cap.id.as_str()))
+        .or_else(|| in_group.next());
     let list = provider_list_model(
         group,
-        &snapshot.capabilities,
+        &s.capabilities,
         verdict,
         local.filter,
-        selected.as_deref(),
-        &local.query,
+        selected.map(|cap| cap.id.as_str()),
+        &local.query.text,
     );
+    let insights: Vec<&Insight> = s
+        .insights
+        .iter()
+        .filter(|insight| {
+            insight.group_id == group.id && !s.dismissed_insights.contains(&insight.id)
+        })
+        .collect();
 
-    // Geometry: list | inspector on top, console drawer below both.
-    let full = ui.available_rect_before_wrap();
-    let console_visible = !local.console_hidden && !snapshot.jobs.is_empty();
-    let content_bottom = if console_visible {
-        full.bottom() - console_height(full.height())
-    } else {
-        full.bottom()
+    let left = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .min_h(0.0)
+        .h_full()
+        .px(theme::S16)
+        .children(stats_strip(
+            p,
+            s.group_stats.get(group.id),
+            s.last_detection_at.map(|at| at.elapsed()),
+        ))
+        .children(insights_block(p, &insights))
+        .child(provider_list(p, k, &list));
+    let right = match selected {
+        Some(cap) => inspector(
+            p,
+            &cap.id,
+            &inspector_model(cap, m.busy().contains(cap.id.as_str())),
+        ),
+        None => col().w_full().pt(theme::S24).items_center().child(fixed(
+            "Select a provider",
+            theme::regular(theme::SIZE_BODY),
+            p.muted,
+        )),
     };
-    let split_x = full.right() - inspector_width(full.width());
-    let list_rect = Rect::from_min_max(full.min, pos2(split_x, content_bottom));
-    let inspector_rect = Rect::from_min_max(
-        pos2(split_x, full.top()),
-        pos2(full.right(), content_bottom),
-    );
-    let console_rect = Rect::from_min_max(pos2(full.left(), content_bottom), full.max);
-    let ppp = ui.pixels_per_point();
-    let hairline = egui::Stroke::new(1.0 / ppp, p.hairline);
-
-    // Middle: the list, with the group's stats strip and insights above it.
-    pane(ui, list_rect, |ui| {
-        egui::Frame::new()
-            .inner_margin(theme::margin(theme::Space::S16, theme::Space::S4))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let dark_mode = ui.visuals().dark_mode;
-                stats_strip(
-                    ui,
-                    p,
-                    snapshot.group_stats.get(group.id),
-                    snapshot.last_detection_at.map(|at| at.elapsed()),
-                    dark_mode,
-                );
-                let group_insights: Vec<&Insight> = snapshot
-                    .insights
-                    .iter()
-                    .filter(|insight| {
-                        insight.group_id == group.id
-                            && !snapshot.dismissed_insights.contains(&insight.id)
-                    })
-                    .collect();
-                if let Some(CapabilityPageEvent::DismissInsight(id)) =
-                    insights_block(ui, p, &group_insights, dark_mode)
-                {
-                    cmds.push(EngineCmd::DismissInsight(id));
-                }
-                match provider_list(ui, p, &list) {
-                    Some(ProviderListEvent::Select(id)) => local.selected_provider = Some(id),
-                    Some(ProviderListEvent::Filter(filter)) => local.filter = filter,
-                    None => {}
-                }
-            });
-    });
-
-    // Right: the inspector, behind a vertical hairline.
-    ui.painter().vline(
-        theme::snap_y(split_x, ppp),
-        inspector_rect.y_range(),
-        hairline,
-    );
-    pane(ui, inspector_rect, |ui| {
-        egui::Frame::new()
-            .fill(p.bg)
-            .inner_margin(theme::margin(theme::Space::S20, theme::Space::S12))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let Some(id) = selected.as_deref() else {
-                    ui.add_space(theme::Space::S24.px());
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new("Select a provider")
-                                .color(p.muted)
-                                .size(theme::SIZE_BODY),
-                        );
-                    });
-                    return;
-                };
-                let Some(cap) = snapshot.capabilities.iter().find(|cap| cap.id == id) else {
-                    return;
-                };
-                let model = inspector_model(cap, busy.contains(id));
-                match inspector(ui, p, &model) {
-                    Some(ProviderAction::Lifecycle(LifecycleAction::Uninstall)) => {
-                        // Destructive: the coverage-consequence confirm owns it.
-                        local.confirm = Some((cap.id.clone(), LifecycleAction::Uninstall));
-                    }
-                    Some(ProviderAction::Lifecycle(action)) => cmds.push(EngineCmd::StartAction {
-                        id: cap.id.clone(),
-                        action,
-                    }),
-                    Some(ProviderAction::Enable) => cmds.push(EngineCmd::SetCapabilityEnabled {
-                        id: cap.id.clone(),
-                        enabled: true,
-                    }),
-                    Some(ProviderAction::Disable) => cmds.push(EngineCmd::SetCapabilityEnabled {
-                        id: cap.id.clone(),
-                        enabled: false,
-                    }),
-                    None => {}
-                }
-            });
-    });
-
-    // Bottom: the console drawer, only while there is a job to show and the
-    // owner has not hidden it.
-    if console_visible {
-        ui.painter().hline(
-            console_rect.x_range(),
-            theme::snap_y(content_bottom, ppp),
-            hairline,
+    let panes = row()
+        .w_full()
+        .pt(theme::S12)
+        .grow(1.0)
+        .min_h(0.0)
+        .items_stretch()
+        .child(left)
+        .child(el().w(1.0).h_full().fill(p.hairline))
+        .child(
+            col()
+                .w(inspector_width(width))
+                .h_full()
+                .min_h(0.0)
+                .px(theme::S20)
+                .child(right),
         );
-        let model = console_model(&snapshot.jobs, local.console_tab.as_deref());
-        pane(ui, console_rect, |ui| {
-            egui::Frame::new()
+    let mut page = col().w_full().grow(1.0).min_h(0.0).child(panes);
+    if !local.console_hidden && !s.jobs.is_empty() {
+        let model = console_model(&s.jobs, local.console_tab.as_deref());
+        page = page.child(hairline(p)).child(
+            col()
+                .w_full()
+                .h(console_height(height))
                 .fill(p.panel)
-                .inner_margin(theme::margin(theme::Space::S12, theme::Space::S8))
-                .show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    match console(ui, p, &model) {
-                        Some(ConsoleEvent::SelectTab(id)) => local.console_tab = Some(id),
-                        Some(ConsoleEvent::Copy) => ui.ctx().copy_text(model.lines.join("\n")),
-                        Some(ConsoleEvent::Collapse) => local.console_hidden = true,
-                        None => {}
-                    }
-                });
-        });
+                .child(console(p, &model, width, local.console_menu, layer)),
+        );
     }
-
-    // Claim the whole page so nothing below lays out into these rects.
-    ui.allocate_rect(full, Sense::hover());
-    cmds
-}
-
-/// A child `Ui` confined and clipped to `rect`.
-fn pane(ui: &mut egui::Ui, rect: Rect, add: impl FnOnce(&mut egui::Ui)) {
-    ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
-        ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-        add(ui);
-    });
+    page
 }

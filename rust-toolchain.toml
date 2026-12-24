@@ -1,0 +1,6 @@
+# Rune's pinned commit needs this exact compiler (edition 2024, rust-version
+# 1.99.1). One file pins it for local builds and CI alike.
+[toolchain]
+channel = "1.99.1"
+profile = "minimal"
+components = ["clippy", "rustfmt", "llvm-tools"]

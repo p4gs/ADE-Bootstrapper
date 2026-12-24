@@ -1,4 +1,3 @@
-pub mod chrome;
 pub mod insights;
 pub mod install;
 pub mod inventory;

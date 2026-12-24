@@ -1,47 +1,8 @@
-//! Text helpers the sidebar and the capability page share. The sidebar view
-//! itself lives in `sidebar.rs` and renders `ade_core::gui::views::SidebarModel`;
-//! what remains here is the label elision every list surface uses and the
-//! freshness phrasing the stats strip must never disagree with.
+//! How long ago the last detection pass finished, in words.
 
-use egui::FontId;
 use std::time::Duration;
 
-/// Lay the label out at body size; if it does not fit, trim characters and
-/// append an ellipsis until it does.
-pub(crate) fn elided(
-    ui: &egui::Ui,
-    label: &str,
-    color: egui::Color32,
-    font: FontId,
-    max_width: f32,
-) -> std::sync::Arc<egui::Galley> {
-    let full = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), color);
-    if full.size().x <= max_width {
-        return full;
-    }
-    let mut keep = label.to_string();
-    loop {
-        keep.pop();
-        if keep.is_empty() {
-            return ui
-                .painter()
-                .layout_no_wrap("…".to_string(), font.clone(), color);
-        }
-        let candidate = format!("{}…", keep.trim_end());
-        let galley = ui.painter().layout_no_wrap(candidate, font.clone(), color);
-        if galley.size().x <= max_width {
-            return galley;
-        }
-    }
-}
-
-/// "Checked 5s ago" — coarse on purpose; the poll repaints often enough that
-/// the words never go stale by more than one interval. `pub(crate)`: the
-/// capability page's stats strip (Phase G) shows the same freshness fact and
-/// must never disagree with the sidebar footer about how to phrase it.
-pub(crate) fn freshness_caption(ago: Duration) -> String {
+pub fn freshness_caption(ago: Duration) -> String {
     let secs = ago.as_secs();
     if secs < 5 {
         "Checked just now".to_string()

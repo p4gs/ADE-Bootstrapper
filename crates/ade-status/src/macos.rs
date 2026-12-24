@@ -1,30 +1,24 @@
 //! ADE Status — macOS menu-bar helper (Rust, no server: links ade-core).
 //!
-//! Drives AppKit DIRECTLY via `objc2` (replacing tray-icon + winit). The
-//! ordering follows the proven PulseMenuBar.swift pattern: the
-//! `NSStatusItem` is created inside `applicationDidFinishLaunching:` on an
-//! `NSApplicationDelegate`, never before `run()`.
+//! The status item, its menu and the app around it are Rune's (`rune::Tray` on a windowless
+//! accessory `rune::App`). Rune hands tray updates to the main thread itself, so the polling
+//! thread repaints the tray directly.
 //!
 //! Verification gotcha (macOS 26 "Tahoe"): third-party status items are
 //! hosted as replica windows OWNED BY Control Center's process — a
 //! CGWindowList probe filtered to THIS pid finds nothing even for a
-//! working item (true for Swift reference apps too). To verify
-//! materialization, diff layer-25 window IDs across launch/kill: this app
-//! adds exactly one 32x33 replica per display and removes it on exit.
+//! working item. To verify materialization, diff layer-25 window IDs
+//! across launch/kill.
 //!
 //! A background thread runs core capability detection on a timeout budget
-//! shorter than its poll interval (the menu bar can never hang — ISC-189),
-//! reads running-job counts from `$ADE_HOME/jobs.json` (written by the
-//! Control Center — ISC-171), and stores the result in a shared snapshot
-//! with a generation counter. A main-thread `NSTimer` re-renders the
-//! button + menu only when the generation moves; AppKit is never touched
-//! off the main thread. Detection failure degrades the menu; it never
+//! shorter than its poll interval (the menu bar can never hang — ISC-189)
+//! and reads running-job counts from `$ADE_HOME/jobs.json` (written by the
+//! Control Center — ISC-171). Detection failure degrades the menu; it never
 //! crashes (ISC-190).
 
-use std::cell::{Cell, OnceCell};
 use std::panic::AssertUnwindSafe;
 use std::process::Command;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ade_core::exec::{real_exec, real_which};
@@ -33,27 +27,15 @@ use ade_core::gui::jobs::{read_jobs_summary, read_last_finished};
 use ade_core::gui::menubar::{build_menubar_payload, tray_title, MenubarPayload};
 use ade_core::gui::state::{ade_home_from_env, load_gui_state};
 use ade_core::types::{ExecFn, WhichFn};
-use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject, Sel};
-use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
-use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSBezierPath, NSCellImagePosition, NSColor, NSImage, NSLineCapStyle, NSLineJoinStyle, NSMenu,
-    NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
-};
-use objc2_foundation::{
-    MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
-    NSString, NSTimer,
-};
+use rune::{App, AppSpec, Shortcut, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 
 const POLL_SECS: u64 = 10;
-const TICK_SECS: f64 = 2.0;
 const PROBE_TIMEOUT_SECS: u64 = 4;
 const MAX_CAPABILITY_ROWS: usize = 20;
 const CONTROL_CENTER_BUNDLE: &str = "com.ade-bootstrapper.control-center";
 
 // ---------------------------------------------------------------------------
-// Data layer (background thread) — unchanged detection pipeline.
+// Data layer (background thread).
 // ---------------------------------------------------------------------------
 
 /// One detection pass, with the live subprocess/PATH implementations.
@@ -101,43 +83,28 @@ fn poll_once_with(exec: ExecFn, which: WhichFn) -> Result<MenubarPayload, String
     .map_err(|_| "detection panicked".to_string())
 }
 
-/// Latest poll result plus a generation counter. The background threads
-/// write; the main-thread timer re-renders only when the generation moves.
-#[derive(Default)]
-struct Snapshot {
-    generation: u64,
-    latest: Option<Result<MenubarPayload, String>>,
+/// The live tray. Empty only until `main` has created it.
+type Slot = Arc<Mutex<Option<Tray>>>;
+
+/// One detection pass, shown as soon as it is known. Never runs on the main thread.
+fn poll_and_show(slot: &Slot) {
+    let result = poll_once();
+    // A poisoned lock only means another poll panicked while painting; the tray is still good.
+    let guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(tray) = guard.as_ref() {
+        show(tray, result.as_ref().ok());
+    }
 }
 
-type Shared = Arc<Mutex<Snapshot>>;
-
-fn lock_snapshot(shared: &Shared) -> MutexGuard<'_, Snapshot> {
-    // A poisoned snapshot mutex only means a writer panicked mid-store;
-    // the data is a plain value, so keep serving it.
-    shared
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn store_poll_result(shared: &Shared, result: Result<MenubarPayload, String>) {
-    let mut guard = lock_snapshot(shared);
-    guard.generation += 1;
-    guard.latest = Some(result);
-}
-
-/// One immediate poll (menu "Refresh Now"). Never blocks the main thread.
-fn spawn_one_shot_poll(shared: Shared) {
-    std::thread::spawn(move || {
-        let result = poll_once();
-        store_poll_result(&shared, result);
-    });
+/// One immediate poll (menu "Refresh Now").
+fn spawn_one_shot_poll(slot: Slot) {
+    std::thread::spawn(move || poll_and_show(&slot));
 }
 
 /// The standing 10s poll loop.
-fn spawn_poll_loop(shared: Shared) {
+fn spawn_poll_loop(slot: Slot) {
     std::thread::spawn(move || loop {
-        let result = poll_once();
-        store_poll_result(&shared, result);
+        poll_and_show(&slot);
         std::thread::sleep(Duration::from_secs(POLL_SECS));
     });
 }
@@ -157,48 +124,53 @@ fn open_control_center() {
 }
 
 // ---------------------------------------------------------------------------
-// Presentation helpers (main thread).
+// The status icon.
 // ---------------------------------------------------------------------------
 
 /// The status button's canvas, in points.
-const ICON_SIZE: f64 = 18.0;
+const ICON_SIZE: u32 = 18;
 
-/// Draw the 18x18 TEMPLATE status icon (Phase F): a rounded square holding a
-/// check, all painted `NSBezierPath` geometry — no text glyph, so nothing can
-/// land on the emoji rendering path. Template images are drawn in black and
-/// tinted by the system, adapting to menu-bar appearance automatically. The
-/// drawing-handler form re-runs the block at every backing scale, so the mark
-/// stays crisp on Retina bars (the deprecated lockFocus path rasterizes
-/// once). `None` means the caller falls back to a text-only title.
-fn status_image() -> Option<Retained<NSImage>> {
-    let handler = block2::RcBlock::new(|_rect: NSRect| -> objc2::runtime::Bool {
-        NSColor::blackColor().setStroke();
-        let outline = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-            NSRect::new(NSPoint::new(2.5, 2.5), NSSize::new(13.0, 13.0)),
-            3.5,
-            3.5,
-        );
-        outline.setLineWidth(1.5);
-        outline.stroke();
-        let check = NSBezierPath::bezierPath();
-        check.setLineWidth(1.6);
-        check.setLineCapStyle(NSLineCapStyle::Round);
-        check.setLineJoinStyle(NSLineJoinStyle::Round);
-        // AppKit coordinates are y-up: the check dips, then rises.
-        check.moveToPoint(NSPoint::new(5.4, 9.3));
-        check.lineToPoint(NSPoint::new(7.9, 6.9));
-        check.lineToPoint(NSPoint::new(12.2, 11.6));
-        check.stroke();
-        objc2::runtime::Bool::YES
-    });
-    let image = NSImage::imageWithSize_flipped_drawingHandler(
-        NSSize::new(ICON_SIZE, ICON_SIZE),
-        false,
-        &handler,
-    );
-    image.setTemplate(true);
-    Some(image)
+/// Distance from `p` to the segment `a`–`b`.
+fn segment_distance(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+    (p.0 - a.0 - t * dx).hypot(p.1 - a.1 - t * dy)
 }
+
+/// The template icon at `scale`: a rounded square holding a check, in black with an antialiased
+/// alpha edge. Rune's tray takes pixels, not a drawing callback, so the strokes are distance fields.
+fn icon_pixels(scale: u32) -> Vec<u8> {
+    let side = ICON_SIZE * scale;
+    let mut pixels = Vec::with_capacity((side * side * 4) as usize);
+    for y in 0..side {
+        for x in 0..side {
+            let at = |v: u32| (v as f32 + 0.5) / scale as f32;
+            let p = (at(x), at(y));
+            // A 13pt square centred on (9, 9), corner radius 3.5, stroked 1.5pt.
+            let (qx, qy) = ((p.0 - 9.0).abs() - 3.0, (p.1 - 9.0).abs() - 3.0);
+            let edge = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - 3.5;
+            let frame = 0.75 - edge.abs();
+            // The check dips, then rises, stroked 1.6pt with round ends.
+            let (start, dip, end) = ((5.4, 8.7), (7.9, 11.1), (12.2, 6.4));
+            let check = 0.8 - segment_distance(p, start, dip).min(segment_distance(p, dip, end));
+            let cover = (frame.max(check) * scale as f32 + 0.5).clamp(0.0, 1.0);
+            pixels.extend([0, 0, 0, (cover * 255.0).round() as u8]);
+        }
+    }
+    pixels
+}
+
+/// Template images are tinted by the system, so the mark follows the menu bar's appearance.
+fn status_icon() -> TrayIcon {
+    TrayIcon::rgba(ICON_SIZE, ICON_SIZE, icon_pixels(1))
+        .with_rgba(ICON_SIZE * 2, ICON_SIZE * 2, icon_pixels(2))
+        .point_size(ICON_SIZE as f32, ICON_SIZE as f32)
+        .template(true)
+}
+
+// ---------------------------------------------------------------------------
+// The dropdown's content, decoupled from the tray (ISC-190).
+// ---------------------------------------------------------------------------
 
 fn counts_line(payload: &MenubarPayload) -> String {
     format!(
@@ -215,26 +187,12 @@ fn counts_line(payload: &MenubarPayload) -> String {
     )
 }
 
-/// Append a disabled informational row.
-fn add_info_item(menu: &NSMenu, mtm: MainThreadMarker, text: &str) {
-    let item = NSMenuItem::new(mtm);
-    item.setTitle(&NSString::from_str(text));
-    item.setEnabled(false);
-    menu.addItem(&item);
-}
-
-// ---------------------------------------------------------------------------
-// The dropdown's content, decoupled from AppKit (ISC-190).
-// ---------------------------------------------------------------------------
-
-/// One row of the dropdown's content, independent of `NSMenu`/`NSMenuItem` —
-/// this is what makes ISC-190's degraded-menu contract provable with a plain
-/// `#[test]` instead of only a live AX walk.
+/// One row of the dropdown's content — plain data, which is what makes
+/// ISC-190's degraded-menu contract provable with a plain `#[test]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MenuEntry {
     /// A disabled informational row.
     Info(String),
-    /// A horizontal separator.
     Separator,
     /// A clickable action row. There is no "disabled action" state in this
     /// menu — a degraded snapshot changes what is shown ABOVE these rows,
@@ -242,18 +200,12 @@ enum MenuEntry {
     Action {
         title: &'static str,
         action: TrayAction,
-        /// The Command-modified key equivalent shown at the row's trailing
-        /// edge — native menus carry them (ISC-309, menu-bar surface);
-        /// AppKit's default modifier for a lowercase equivalent is Command,
-        /// so plain "r"/"o"/"q" render and fire as
-        /// Cmd-R / Cmd-O / Cmd-Q while the menu is open.
+        /// The key pressed with Command, shown at the row's trailing edge
+        /// (ISC-309, menu-bar surface).
         key: &'static str,
     },
 }
 
-/// The selector an action row invokes, kept as plain data so `menu_plan`
-/// never touches `Sel`/AppKit — only `build_menu` maps it to the real
-/// selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TrayAction {
     Refresh,
@@ -261,8 +213,24 @@ enum TrayAction {
     Quit,
 }
 
+impl TrayAction {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Refresh => "refresh",
+            Self::OpenControlCenter => "open",
+            Self::Quit => "quit",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        [Self::Refresh, Self::OpenControlCenter, Self::Quit]
+            .into_iter()
+            .find(|action| action.id() == id)
+    }
+}
+
 /// The whole dropdown's content, computed from the latest poll result alone.
-/// Pure: no AppKit, no I/O.
+/// Pure: no tray, no I/O.
 ///
 /// The three action rows are appended UNCONDITIONALLY, after the payload
 /// section and regardless of whether `payload` is present — this IS the
@@ -311,216 +279,75 @@ fn menu_plan(payload: Option<&MenubarPayload>) -> Vec<MenuEntry> {
 }
 
 // ---------------------------------------------------------------------------
-// App delegate — owns the NSStatusItem, renders snapshots on the main thread.
+// The tray itself.
 // ---------------------------------------------------------------------------
 
-struct Ivars {
-    shared: Shared,
-    status_item: OnceCell<Retained<NSStatusItem>>,
-    rendered_generation: Cell<Option<u64>>,
-    /// The template status icon, drawn once. `None` inside means creation
-    /// failed and every render falls back to the text-only title.
-    icon: OnceCell<Option<Retained<NSImage>>>,
+fn tray_items(plan: &[MenuEntry]) -> Vec<TrayItem> {
+    plan.iter()
+        .map(|entry| match entry {
+            MenuEntry::Info(text) => TrayItem::action("info", text.as_str()).enabled(false),
+            MenuEntry::Separator => TrayItem::Separator,
+            MenuEntry::Action { title, action, key } => {
+                let item = TrayItem::action(action.id(), *title);
+                match format!("mod+{key}").parse::<Shortcut>() {
+                    Ok(shortcut) => item.key_equivalent(shortcut),
+                    Err(_) => item,
+                }
+            }
+        })
+        .collect()
 }
 
-define_class!(
-    // SAFETY:
-    // - The superclass NSObject does not have any subclassing requirements.
-    // - `Delegate` does not implement `Drop`.
-    #[unsafe(super = NSObject)]
-    #[thread_kind = MainThreadOnly]
-    #[name = "AdeStatusDelegate"]
-    #[ivars = Ivars]
-    struct Delegate;
-
-    // SAFETY: `NSObjectProtocol` has no safety requirements.
-    unsafe impl NSObjectProtocol for Delegate {}
-
-    // SAFETY: `NSApplicationDelegate` has no safety requirements.
-    unsafe impl NSApplicationDelegate for Delegate {
-        // SAFETY: The signature is correct.
-        #[unsafe(method(applicationDidFinishLaunching:))]
-        fn did_finish_launching(&self, _notification: &NSNotification) {
-            // Proven ordering (PulseMenuBar.swift): create the status item
-            // HERE, once AppKit has fully launched.
-            let status_item =
-                NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
-            self.ivars()
-                .status_item
-                .set(status_item)
-                .expect("applicationDidFinishLaunching runs once");
-            self.render();
-
-            let target: &AnyObject = self;
-            // SAFETY: `tick:` is defined on this class below, and the
-            // delegate outlives the timer (retained for the process
-            // lifetime by `main` while `app.run()` never returns).
-            unsafe {
-                NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                    TICK_SECS,
-                    target,
-                    sel!(tick:),
-                    None,
-                    true,
-                );
-            }
-        }
+/// The text beside the icon and the spoken label. Healthy is a bare icon,
+/// needs-attention adds the count, broken adds "!", and a tray with no
+/// payload at all states "?" — the label carries the full sentence.
+fn face(payload: Option<&MenubarPayload>) -> (String, String) {
+    match payload {
+        Some(payload) => (tray_title(payload), format!("ADE — {}", payload.label)),
+        None => ("?".to_string(), "ADE — status unavailable".to_string()),
     }
+}
 
-    impl Delegate {
-        #[unsafe(method(tick:))]
-        fn tick(&self, _timer: &NSTimer) {
-            let generation = lock_snapshot(&self.ivars().shared).generation;
-            if self.ivars().rendered_generation.get() == Some(generation) {
-                return;
-            }
-            self.render();
-        }
-
-        #[unsafe(method(refreshNow:))]
-        fn refresh_now(&self, _sender: Option<&AnyObject>) {
-            spawn_one_shot_poll(Arc::clone(&self.ivars().shared));
-        }
-
-        #[unsafe(method(openControlCenter:))]
-        fn open_control_center_action(&self, _sender: Option<&AnyObject>) {
-            open_control_center();
-        }
-
-        #[unsafe(method(quitApp:))]
-        fn quit_app(&self, _sender: Option<&AnyObject>) {
-            NSApplication::sharedApplication(self.mtm()).terminate(None);
-        }
-    }
-);
-
-impl Delegate {
-    fn new(mtm: MainThreadMarker, shared: Shared) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(Ivars {
-            shared,
-            status_item: OnceCell::new(),
-            rendered_generation: Cell::new(None),
-            icon: OnceCell::new(),
-        });
-        // SAFETY: The signature of `NSObject`'s `init` method is correct.
-        unsafe { msg_send![super(this), init] }
-    }
-
-    /// Repaint the status button + dropdown from the latest snapshot.
-    /// Main thread only (`&self` proves it: the class is MainThreadOnly).
-    fn render(&self) {
-        let mtm = self.mtm();
-        let ivars = self.ivars();
-        let (generation, latest) = {
-            let guard = lock_snapshot(&ivars.shared);
-            (guard.generation, guard.latest.clone())
-        };
-        ivars.rendered_generation.set(Some(generation));
-        let payload = match &latest {
-            Some(Ok(payload)) => Some(payload),
-            _ => None,
-        };
-
-        let status_item = ivars
-            .status_item
-            .get()
-            .expect("render only runs after applicationDidFinishLaunching");
-        // ASCII status vocabulary (Phase F): healthy is a bare template icon,
-        // needs-attention adds the count, broken adds "!", and a tray with no
-        // payload at all states "?" — the AX label carries the full sentence.
-        let (title, ax_label) = match payload {
-            Some(payload) => (tray_title(payload), format!("ADE — {}", payload.label)),
-            None => ("?".to_string(), "ADE — status unavailable".to_string()),
-        };
-        if let Some(button) = status_item.button(mtm) {
-            match ivars.icon.get_or_init(status_image) {
-                Some(image) => {
-                    button.setImage(Some(image));
-                    button.setImagePosition(if title.is_empty() {
-                        NSCellImagePosition::ImageOnly
-                    } else {
-                        NSCellImagePosition::ImageLeft
-                    });
-                    button.setTitle(&NSString::from_str(&title));
-                }
-                None => {
-                    // Text-only fallback: the app name keeps the item findable
-                    // when there is no icon to carry that job.
-                    let text = if title.is_empty() {
-                        "ADE".to_string()
-                    } else {
-                        format!("ADE {title}")
-                    };
-                    button.setTitle(&NSString::from_str(&text));
-                }
-            }
-            button.setAccessibilityLabel(Some(&NSString::from_str(&ax_label)));
-        }
-        // Replacing the whole menu is fine even while it is open.
-        status_item.setMenu(Some(&self.build_menu(payload)));
-    }
-
-    fn build_menu(&self, payload: Option<&MenubarPayload>) -> Retained<NSMenu> {
-        let mtm = self.mtm();
-        let menu = NSMenu::new(mtm);
-        // Info rows are plain disabled items; opt out of AppKit's automatic
-        // enabling so `setEnabled` is authoritative.
-        menu.setAutoenablesItems(false);
-        for entry in menu_plan(payload) {
-            match entry {
-                MenuEntry::Info(text) => add_info_item(&menu, mtm, &text),
-                MenuEntry::Separator => menu.addItem(&NSMenuItem::separatorItem(mtm)),
-                MenuEntry::Action { title, action, key } => {
-                    let sel = match action {
-                        TrayAction::Refresh => sel!(refreshNow:),
-                        TrayAction::OpenControlCenter => sel!(openControlCenter:),
-                        TrayAction::Quit => sel!(quitApp:),
-                    };
-                    menu.addItem(&self.action_item(mtm, title, sel, key));
-                }
-            }
-        }
-        menu
-    }
-
-    fn action_item(
-        &self,
-        mtm: MainThreadMarker,
-        title: &str,
-        action: Sel,
-        key: &str,
-    ) -> Retained<NSMenuItem> {
-        let item = NSMenuItem::new(mtm);
-        item.setTitle(&NSString::from_str(title));
-        item.setEnabled(true);
-        // Native menus carry their key equivalents; a lowercase equivalent
-        // defaults to the Command modifier, which is exactly the convention
-        // (Cmd-Q quit, Cmd-R refresh, Cmd-O open).
-        item.setKeyEquivalent(&NSString::from_str(key));
-        let target: &AnyObject = self;
-        // SAFETY: `action` is a selector defined on this class, and the
-        // delegate (the unretained target) outlives every menu it builds —
-        // it is the app delegate, kept alive in `main` for the process
-        // lifetime.
-        unsafe {
-            item.setTarget(Some(target));
-            item.setAction(Some(action));
-        }
-        item
-    }
+/// Repaint the status button and dropdown. Safe from any thread.
+fn show(tray: &Tray, payload: Option<&MenubarPayload>) {
+    let (title, label) = face(payload);
+    tray.set_title(title);
+    tray.set_accessibility_label(label);
+    tray.set_menu(tray_items(&menu_plan(payload)));
 }
 
 pub fn main() {
-    let mtm = MainThreadMarker::new().expect("ade-status must run on the main thread");
+    // The helper never opens a window; Rune still wants a view for the one it could open.
+    let spec = AppSpec::new("ADE Status", (1.0, 1.0), || (), |_: &(), _| rune::el());
+    let app = App::new(spec).windowless().accessory();
 
-    let shared: Shared = Arc::new(Mutex::new(Snapshot::default()));
-    spawn_poll_loop(Arc::clone(&shared));
-
-    let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-
-    let delegate = Delegate::new(mtm, shared);
-    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    let slot: Slot = Arc::default();
+    let (handle, for_menu) = (app.handle(), Arc::clone(&slot));
+    let on_event = move |event| {
+        let TrayEvent::Menu(id) = event else { return };
+        match TrayAction::from_id(&id) {
+            Some(TrayAction::Refresh) => spawn_one_shot_poll(Arc::clone(&for_menu)),
+            Some(TrayAction::OpenControlCenter) => {
+                std::thread::spawn(open_control_center);
+            }
+            Some(TrayAction::Quit) => handle.quit(),
+            None => {}
+        }
+    };
+    let spec = TraySpec::new("com.ade-bootstrapper.status", "ADE Status", status_icon())
+        .menu(tray_items(&menu_plan(None)))
+        .menu_on_primary_click(true);
+    match Tray::new(spec, on_event) {
+        Ok(tray) => {
+            show(&tray, None);
+            *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tray);
+        }
+        Err(error) => {
+            eprintln!("ade-status: the menu-bar item could not be created: {error}");
+            std::process::exit(1);
+        }
+    }
+    spawn_poll_loop(slot);
     app.run();
 }
 
@@ -529,8 +356,8 @@ pub fn main() {
 // opens with a degraded notice and "Open Control Center"/"Quit" keep
 // working; the tray never hangs and never crashes.
 //
-// Everything here is pure Rust (`menu_plan`, `poll_once_with`) — no AppKit,
-// no `MainThreadMarker` needed, so these run as ordinary `#[test]`s under
+// Everything here is pure Rust (`menu_plan`, `poll_once_with`) — no tray and
+// no main thread needed, so these run as ordinary `#[test]`s under
 // plain `cargo test`, not just as a live/manual check.
 // ---------------------------------------------------------------------------
 #[cfg(test)]
@@ -703,5 +530,62 @@ mod tests {
             "poll_once_with took {:?}, longer than 2x the probe timeout — the tray would hang",
             started.elapsed()
         );
+    }
+
+    /// The plan reaches Rune's menu whole: info rows disabled, actions enabled with their shortcut.
+    #[test]
+    fn tray_items_keep_the_plan() {
+        let plan = menu_plan(None);
+        let items = tray_items(&plan);
+        assert_eq!(items.len(), plan.len());
+        for (entry, item) in plan.iter().zip(&items) {
+            match entry {
+                MenuEntry::Info(text) => {
+                    assert_eq!(
+                        *item,
+                        TrayItem::action("info", text.as_str()).enabled(false)
+                    );
+                }
+                MenuEntry::Separator => assert_eq!(*item, TrayItem::Separator),
+                MenuEntry::Action { action, key, .. } => {
+                    assert_eq!(TrayAction::from_id(action.id()), Some(*action));
+                    let shortcut: Shortcut = format!("mod+{key}").parse().expect("shortcut");
+                    assert_eq!(item.key_equivalent_shortcut(), Some(&shortcut));
+                }
+            }
+        }
+        assert_eq!(TrayAction::from_id("info"), None);
+    }
+
+    #[test]
+    fn the_title_and_label_state_an_unavailable_tray() {
+        assert_eq!(
+            face(None),
+            ("?".to_string(), "ADE — status unavailable".to_string())
+        );
+        let payload = sample_payload();
+        assert_eq!(
+            face(Some(&payload)),
+            (tray_title(&payload), format!("ADE — {}", payload.label))
+        );
+    }
+
+    /// A template image is black ink with alpha: the frame and the check are drawn, the rest is clear.
+    #[test]
+    fn the_icon_is_a_framed_check_in_black_ink() {
+        for scale in [1, 2] {
+            let side = ICON_SIZE * scale;
+            let pixels = icon_pixels(scale);
+            assert_eq!(pixels.len() as u32, side * side * 4);
+            assert!(pixels.chunks(4).all(|p| p[..3] == [0, 0, 0]));
+            let alpha = |x: f32, y: f32| {
+                let (px, py) = ((x * scale as f32) as u32, (y * scale as f32) as u32);
+                pixels[((py * side + px) * 4 + 3) as usize]
+            };
+            assert_eq!(alpha(0.2, 0.2), 0, "outside");
+            assert_eq!(alpha(5.0, 5.0), 0, "inside the frame, off the check");
+            assert!(alpha(9.0, 2.6) > 120, "top edge");
+            assert!(alpha(7.9, 11.0) > 120, "the check's corner");
+        }
     }
 }
