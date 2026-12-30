@@ -17,6 +17,9 @@ pub struct TestFn {
     /// `None`: no `should_panic`. `Some(None)`: any panic passes.
     /// `Some(Some(text))`: the panic message must contain `text`.
     pub should_panic: Option<Option<String>>,
+    /// The `cfg_attr` condition `should_panic` sits under, if any. `None`
+    /// means it always applies.
+    pub should_panic_when: Option<String>,
     /// The body, written compactly; equal bodies mean the same test.
     pub body: String,
     pub asserts: Vec<Assertion>,
@@ -61,16 +64,33 @@ struct Attrs {
     ignored: bool,
     cfgs: Vec<String>,
     should_panic: Option<Option<String>>,
+    should_panic_when: Option<String>,
+}
+
+/// Joins an outer `cfg_attr` condition with an inner one. `test` is always
+/// true in a test build, so it adds nothing.
+fn and_cond(outer: Option<&str>, pred: String) -> Option<String> {
+    match (outer, pred.as_str()) {
+        (outer, "test") => outer.map(str::to_string),
+        (None, _) => Some(pred),
+        (Some(o), _) => Some(format!("all({o},{pred})")),
+    }
 }
 
 impl Attrs {
     fn add(&mut self, attr: &[Tree]) {
+        self.add_when(attr, None);
+    }
+
+    /// Adds one attribute. `when` is the `cfg_attr` condition it sits under:
+    /// `None` means it always applies.
+    fn add_when(&mut self, attr: &[Tree], when: Option<&str>) {
         let mut path = String::new();
         let mut rest = attr;
         while let Some((first, tail)) = rest.split_first() {
             match first.leaf_text() {
                 Some(t) if first.ident().is_some() || t == "::" => {
-                    path.push_str(t);
+                    path.push_str(t.trim_start_matches("r#"));
                     rest = tail;
                 }
                 _ => break,
@@ -78,9 +98,11 @@ impl Attrs {
         }
         let args = rest.first().and_then(|t| t.group('('));
         match path.as_str() {
-            "test" => self.test = true,
-            p if p.ends_with("::test") => self.test = true,
+            "test" => self.set_test(when),
+            p if p.ends_with("::test") => self.set_test(when),
+            // An `ignore` that may apply is counted: it can switch the test off.
             "ignore" => self.ignored = true,
+            // A `cfg` that may apply is counted: it can drop the test.
             "cfg" => {
                 let pred = normalize(args.unwrap_or(&[]));
                 if pred != "test" {
@@ -89,10 +111,13 @@ impl Attrs {
             }
             "cfg_attr" => {
                 // `cfg_attr(pred, a, b, …)`: each attribute after the
-                // predicate may apply, so count it as if it always does.
+                // predicate applies only when `pred` holds.
                 let args = args.unwrap_or(&[]);
-                for attr in args.split(|t| t.is_punct(",")).skip(1) {
-                    self.add(attr);
+                let mut parts = args.split(|t| t.is_punct(","));
+                let pred = normalize(parts.next().unwrap_or(&[]));
+                let cond = and_cond(when, pred);
+                for attr in parts {
+                    self.add_when(attr, cond.as_deref());
                 }
             }
             "should_panic" => {
@@ -103,8 +128,18 @@ impl Attrs {
                     None => string_after_eq(rest),
                 };
                 self.should_panic = Some(text);
+                self.should_panic_when = when.map(str::to_string);
             }
             _ => {}
+        }
+    }
+
+    /// `#[test]`, or `cfg_attr(pred, test)`: then the test exists only when
+    /// `pred` holds, which is the same as a `cfg(pred)` on it.
+    fn set_test(&mut self, when: Option<&str>) {
+        self.test = true;
+        if let Some(cond) = when {
+            self.cfgs.push(cond.to_string());
         }
     }
 }
@@ -233,7 +268,9 @@ fn scan(
                 if attrs.test {
                     let mut cfgs = scope_cfgs.clone();
                     cfgs.extend(attrs.cfgs);
-                    let body = body.unwrap_or(&[]);
+                    // The body as compared leaves out those leading inner
+                    // attributes; they are judged as attributes.
+                    let body = &inner[k..];
                     out.push(TestFn {
                         module: module.to_vec(),
                         name: name.to_string(),
@@ -241,6 +278,7 @@ fn scan(
                         ignored: attrs.ignored,
                         cfgs,
                         should_panic: attrs.should_panic,
+                        should_panic_when: attrs.should_panic_when,
                         body: normalize(body),
                         asserts: find_asserts(body),
                     });
