@@ -88,10 +88,11 @@ impl Attrs {
                 }
             }
             "cfg_attr" => {
+                // `cfg_attr(pred, a, b, …)`: each attribute after the
+                // predicate may apply, so count it as if it always does.
                 let args = args.unwrap_or(&[]);
-                let after_pred = args.iter().skip_while(|t| !t.is_punct(","));
-                if after_pred.clone().any(|t| t.ident() == Some("ignore")) {
-                    self.ignored = true;
+                for attr in args.split(|t| t.is_punct(",")).skip(1) {
+                    self.add(attr);
                 }
             }
             "should_panic" => {
@@ -217,7 +218,18 @@ fn scan(
                     }
                     j += 1;
                 }
-                let attrs = std::mem::take(&mut pending);
+                let mut attrs = std::mem::take(&mut pending);
+                // Inner attributes at the top of the body (`fn a() { #![ignore] … }`)
+                // apply to the function just like outer ones.
+                let mut k = 0;
+                let inner = body.unwrap_or(&[]);
+                while k + 2 < inner.len() && inner[k].is_punct("#") && inner[k + 1].is_punct("!") {
+                    match inner[k + 2].group('[') {
+                        Some(attr) => attrs.add(attr),
+                        None => break,
+                    }
+                    k += 3;
+                }
                 if attrs.test {
                     let mut cfgs = scope_cfgs.clone();
                     cfgs.extend(attrs.cfgs);

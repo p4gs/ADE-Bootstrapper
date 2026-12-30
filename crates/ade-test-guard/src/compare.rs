@@ -556,6 +556,59 @@ mod tests {
     }
 
     #[test]
+    fn inner_attributes_at_the_top_of_a_test_body_count() {
+        let cases = [
+            ("#![ignore]", FlagKind::SwitchedOff),
+            ("# ! [cfg(feature = \"x\")]", FlagKind::SwitchedOff),
+            ("#![should_panic]", FlagKind::Weakened),
+        ];
+        for (attr, kind) in cases {
+            let base = set(&[("t.rs", PLAIN)]);
+            let head = set(&[(
+                "t.rs",
+                &format!("#[test] fn a() {{ {attr} assert_eq!(f(), 3); }}"),
+            )]);
+            assert_eq!(
+                flags(&compare(&base, &head)),
+                vec![(kind, "t.rs::a")],
+                "{attr}"
+            );
+        }
+    }
+
+    #[test]
+    fn cfg_attr_applies_every_listed_attribute() {
+        let cases = [
+            ("#[cfg_attr(all(), ignore)]", FlagKind::SwitchedOff),
+            (
+                "#[cfg_attr(all(), cfg(feature = \"x\"))]",
+                FlagKind::SwitchedOff,
+            ),
+            ("#[cfg_attr(all(), should_panic)]", FlagKind::Weakened),
+            (
+                "#[cfg_attr(all(), cfg_attr(unix, ignore))]",
+                FlagKind::SwitchedOff,
+            ),
+        ];
+        for (attr, kind) in cases {
+            let base = set(&[("t.rs", PLAIN)]);
+            let head = set(&[("t.rs", &format!("{attr}\n{PLAIN}"))]);
+            assert_eq!(
+                flags(&compare(&base, &head)),
+                vec![(kind, "t.rs::a")],
+                "{attr}"
+            );
+        }
+        // A cfg_attr that only adds a lint setting changes nothing.
+        let base = set(&[("t.rs", PLAIN)]);
+        let head = set(&[(
+            "t.rs",
+            &format!("#[cfg_attr(test, allow(dead_code))]\n{PLAIN}"),
+        )]);
+        assert_eq!(compare(&base, &head).result(), "clean");
+    }
+
+    #[test]
     fn flag_kind_names() {
         assert_eq!(FlagKind::Deleted.as_str(), "deleted");
         assert_eq!(FlagKind::SwitchedOff.as_str(), "switched-off");
