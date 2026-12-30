@@ -168,12 +168,15 @@ fn scan(
         let t = &trees[i];
         let next = trees.get(i + 1);
         let next2 = trees.get(i + 2);
-        if t.is_punct("#!") {
-            // Inner attribute: applies to the enclosing module or file.
-            if let Some(attr) = next.and_then(|n| n.group('[')) {
+        if t.is_punct("#") && next.is_some_and(|n| n.is_punct("!")) {
+            // Inner attribute `#![…]` (spaces and comments allowed between
+            // the three parts): applies to the enclosing module or file.
+            if let Some(attr) = next2.and_then(|n| n.group('[')) {
                 let mut inner = Attrs::default();
                 inner.add(attr);
                 scope_cfgs.extend(inner.cfgs);
+                i += 3;
+                continue;
             }
             i += 2;
             continue;
@@ -312,14 +315,22 @@ fn words(trees: &[Tree]) -> Vec<String> {
 }
 
 fn strength(name: &str, args: &[Tree]) -> u8 {
+    let debug_only = name.starts_with("debug_");
     let base = name
         .trim_start_matches("debug_")
         .trim_start_matches("prop_");
-    match base {
+    let full = match base {
         "assert_eq" => 3,
         "assert" => condition_strength(args),
         "assert_ne" => 1,
         _ => 2,
+    };
+    // `debug_assert*!` is compiled out when debug assertions are off (for
+    // example `cargo test --release`), so it checks less than `assert*!`.
+    if debug_only {
+        full.saturating_sub(1)
+    } else {
+        full
     }
 }
 
