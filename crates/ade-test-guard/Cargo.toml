@@ -1,0 +1,11 @@
+[package]
+name = "ade-test-guard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Report-only check: Rust tests deleted, switched off or weakened between a PR and its base"
+
+# No dependencies on purpose: the check reads Rust with its own small lexer so
+# it adds nothing to the supply chain.
+[dependencies]
