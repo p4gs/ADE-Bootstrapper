@@ -80,9 +80,12 @@ impl Tree {
     }
 }
 
-const MULTI_PUNCT: [&str; 25] = [
+// `#!` is deliberately not joined: Rust allows whitespace and comments
+// between `#`, `!` and `[` in an inner attribute, so the scanner matches the
+// three trees instead.
+const MULTI_PUNCT: [&str; 24] = [
     "..=", "...", "<<=", ">>=", "::", "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=",
-    "*=", "/=", "%=", "^=", "&=", "|=", "<<", ">>", "..", "#!",
+    "*=", "/=", "%=", "^=", "&=", "|=", "<<", ">>", "..",
 ];
 
 struct Lexer {
@@ -322,11 +325,6 @@ impl Lexer {
                 .enumerate()
                 .all(|(i, pc)| self.peek(i) == Some(pc));
             if matches {
-                // `#!` is only an inner attribute opener when `[` follows;
-                // otherwise lex `#` and `!` separately.
-                if p == "#!" && self.peek(2) != Some('[') {
-                    continue;
-                }
                 for _ in 0..n {
                     self.bump();
                 }
@@ -495,8 +493,8 @@ mod tests {
             texts("a>=b==c..=d"),
             vec!["a", ">=", "b", "==", "c", "..=", "d"]
         );
-        assert_eq!(texts("#![x]"), vec!["#!", "[", "x", "]"]);
-        assert_eq!(texts("#!x"), vec!["#", "!", "x"]);
+        assert_eq!(texts("#![x]"), vec!["#", "!", "[", "x", "]"]);
+        assert_eq!(texts("# /* c */ ! [x]"), vec!["#", "!", "[", "x", "]"]);
     }
 
     #[test]

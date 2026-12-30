@@ -236,6 +236,11 @@ fn judge(old: &Located, new: &Located, out: &mut Vec<Finding>) {
             FlagKind::Weakened,
             format!("should_panic removed: no longer checks that it panics{moved}"),
         ),
+        // A test that failed by panicking now passes by panicking.
+        (None, Some(_)) => flag(
+            FlagKind::Weakened,
+            format!("should_panic added: now passes when it panics{moved}"),
+        ),
         (Some(Some(expected)), Some(now)) => {
             let looser = match now {
                 Some(now) => now != expected && expected.contains(now.as_str()),
@@ -453,6 +458,101 @@ mod tests {
         assert_eq!(r.findings[0].detail, "assert removed: `assert_eq!(f(1),2)`");
         assert_eq!(r.base_tests, 1);
         assert_eq!(r.files_checked, 1);
+    }
+
+    const PLAIN: &str = "#[test] fn a() { assert_eq!(f(), 3); }\n";
+
+    #[test]
+    fn spaced_inner_cfg_at_file_level_is_switched_off() {
+        for attr in [
+            "#![cfg(feature = \"x\")]",
+            "# ! [cfg(feature = \"x\")]",
+            "#! [cfg(feature = \"x\")]",
+            "# /* c */ ! /* c */ [cfg(feature = \"x\")]",
+        ] {
+            let base = set(&[("t.rs", PLAIN)]);
+            let head = set(&[("t.rs", &format!("{attr}\n{PLAIN}"))]);
+            let r = compare(&base, &head);
+            assert_eq!(
+                flags(&r),
+                vec![(FlagKind::SwitchedOff, "t.rs::a")],
+                "{attr}"
+            );
+            assert_eq!(
+                r.findings[0].detail, "now only built under cfg(feature=\"x\")",
+                "{attr}"
+            );
+        }
+    }
+
+    #[test]
+    fn spaced_inner_cfg_in_inline_module_is_switched_off() {
+        let base = set(&[(
+            "s.rs",
+            "mod tests {\n#[test] fn a() { assert_eq!(f(), 3); }\n}",
+        )]);
+        for attr in ["# ! [cfg(feature = \"x\")]", "#! [cfg(feature = \"x\")]"] {
+            let head = set(&[(
+                "s.rs",
+                &format!("mod tests {{\n{attr}\n#[test] fn a() {{ assert_eq!(f(), 3); }}\n}}"),
+            )]);
+            let r = compare(&base, &head);
+            assert_eq!(
+                flags(&r),
+                vec![(FlagKind::SwitchedOff, "s.rs::tests::a")],
+                "{attr}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_panic_added_to_existing_test_is_weakened() {
+        let base = set(&[("t.rs", "#[test] fn a() { assert_eq!(1, 2); }")]);
+        for attr in ["#[should_panic]", "#[should_panic(expected = \"x\")]"] {
+            let head = set(&[(
+                "t.rs",
+                &format!("#[test] {attr} fn a() {{ assert_eq!(1, 2); }}"),
+            )]);
+            let r = compare(&base, &head);
+            assert_eq!(flags(&r), vec![(FlagKind::Weakened, "t.rs::a")], "{attr}");
+            assert_eq!(
+                r.findings[0].detail,
+                "should_panic added: now passes when it panics"
+            );
+        }
+    }
+
+    #[test]
+    fn new_test_with_should_panic_is_clean() {
+        let base = set(&[("t.rs", PLAIN)]);
+        let head = set(&[(
+            "t.rs",
+            &format!("{PLAIN}#[test] #[should_panic] fn b() {{ g(); }}\n"),
+        )]);
+        assert_eq!(compare(&base, &head).result(), "clean");
+    }
+
+    #[test]
+    fn assert_to_debug_assert_is_weakened() {
+        let base = set(&[(
+            "t.rs",
+            "#[test] fn a() { assert_eq!(f(), 3); assert!(g().is_ok()); }",
+        )]);
+        let head = set(&[(
+            "t.rs",
+            "#[test] fn a() { debug_assert_eq!(f(), 3); debug_assert!(g().is_ok()); }",
+        )]);
+        let r = compare(&base, &head);
+        let details: Vec<&str> = r.findings.iter().map(|f| f.detail.as_str()).collect();
+        assert_eq!(
+            details,
+            vec![
+                "assert loosened: `assert!(g().is_ok())` -> `debug_assert!(g().is_ok())`",
+                "assert loosened: `assert_eq!(f(),3)` -> `debug_assert_eq!(f(),3)`",
+            ]
+        );
+        // The reverse checks more, so it is not flagged.
+        assert_eq!(compare(&head, &base).result(), "clean");
     }
 
     #[test]
