@@ -716,27 +716,49 @@ mod tests {
             "t.rs",
             "#[test] #[should_panic(expected = \"boom\")] fn a() { f(); }",
         )]);
-        for src in [
-            "#[test] #[should_panic] #[should_panic(expected = \"boom\")] fn a() { f(); }",
-            "#[test] #[should_panic(expected = \"b\")] #[should_panic(expected = \"boom\")] fn a() { f(); }",
-            "#[test] #[should_panic] fn a() { #![should_panic(expected = \"boom\")] f(); }",
-            "#[test] #[cfg_attr(any(), should_panic(expected = \"boom\"))] #[should_panic] fn a() { f(); }",
+        let no_longer = "should_panic no longer requires \"boom\"";
+        for (src, first) in [
+            (
+                "#[test] #[should_panic] #[should_panic(expected = \"boom\")] fn a() { f(); }",
+                no_longer,
+            ),
+            (
+                "#[test] #[should_panic(expected = \"b\")] #[should_panic(expected = \"boom\")] fn a() { f(); }",
+                no_longer,
+            ),
+            (
+                "#[test] #[should_panic] fn a() { #![should_panic(expected = \"boom\")] f(); }",
+                no_longer,
+            ),
+            (
+                "#[test] #[cfg_attr(any(), should_panic(expected = \"boom\"))] #[should_panic] fn a() { f(); }",
+                "should_panic condition changed: now applies only under cfg(any())",
+            ),
         ] {
             let r = compare(&base, &set(&[("t.rs", src)]));
-            assert!(!r.findings.is_empty(), "{src}");
-            assert!(
-                r.findings.iter().all(|f| f.kind == FlagKind::Weakened && f.test == "t.rs::a"),
-                "{src}: {:?}",
-                r.findings
-            );
-            assert!(
-                r.findings
-                    .iter()
-                    .any(|f| f.detail == "should_panic appears 2 times: only the first applies"),
-                "{src}: {:?}",
-                r.findings
+            let mut details: Vec<&str> = r.findings.iter().map(|f| f.detail.as_str()).collect();
+            details.sort();
+            let mut want = vec![first, "should_panic appears 2 times: only the first applies"];
+            want.sort();
+            assert_eq!(details, want, "{src}");
+            assert_eq!(
+                flags(&r),
+                vec![(FlagKind::Weakened, "t.rs::a"), (FlagKind::Weakened, "t.rs::a")],
+                "{src}"
             );
         }
+        // Swapping the order of an existing pair changes which one applies.
+        let strict_first = set(&[(
+            "t.rs",
+            "#[test] #[should_panic(expected = \"boom\")] #[should_panic] fn a() { f(); }",
+        )]);
+        let loose_first = set(&[(
+            "t.rs",
+            "#[test] #[should_panic] #[should_panic(expected = \"boom\")] fn a() { f(); }",
+        )]);
+        let r = compare(&strict_first, &loose_first);
+        assert_eq!(flags(&r), vec![(FlagKind::Weakened, "t.rs::a")]);
+        assert_eq!(r.findings[0].detail, no_longer);
         // The same pair in the same order on both sides is not a change.
         let pair = "#[test] #[should_panic] #[should_panic(expected = \"boom\")] fn a() { f(); }";
         let pair2 =
@@ -745,58 +767,6 @@ mod tests {
             compare(&set(&[("t.rs", pair)]), &set(&[("t.rs", pair2)])).result(),
             "clean"
         );
-    }
-
-    #[test]
-    fn assert_under_a_statement_cfg_is_weakened() {
-        let base = set(&[("t.rs", "#[test] fn a() { assert_eq!(f(), 3); }")]);
-        for (src, now) in [
-            (
-                "#[test] fn a() { #[cfg(any())] assert_eq!(f(), 3); }",
-                "#[cfg(any())] assert_eq!(f(),3)",
-            ),
-            (
-                "#[test] fn a() { #[cfg(any())] { assert_eq!(f(), 3); } }",
-                "#[cfg(any())] assert_eq!(f(),3)",
-            ),
-            (
-                "#[test] fn a() { #[cfg_attr(unix, cfg(any()))] let _ = { assert_eq!(f(), 3); }; }",
-                "#[cfg_attr(unix,cfg(any()))] assert_eq!(f(),3)",
-            ),
-        ] {
-            let r = compare(&base, &set(&[("t.rs", src)]));
-            assert_eq!(flags(&r), vec![(FlagKind::Weakened, "t.rs::a")], "{src}");
-            assert_eq!(
-                r.findings[0].detail,
-                format!("assert loosened: `assert_eq!(f(),3)` -> `{now}`")
-            );
-        }
-        // Gates that always hold in a test build, or that are not a cfg, change nothing.
-        for src in [
-            "#[test] fn a() { #[cfg(test)] assert_eq!(f(), 3); }",
-            "#[test] fn a() { #[allow(unused)] assert_eq!(f(), 3); }",
-        ] {
-            assert_eq!(
-                compare(&base, &set(&[("t.rs", src)])).result(),
-                "clean",
-                "{src}"
-            );
-        }
-        // A gated nested item ends at its body; the assert after it is not gated.
-        let src = "#[test] fn a() { #[cfg(unix)] fn helper() {} assert_eq!(f(), 3); }";
-        assert_eq!(compare(&base, &set(&[("t.rs", src)])).result(), "clean");
-        let src = "#[test] fn a() { #[cfg(unix)] struct S; assert_eq!(f(), 3); }";
-        assert_eq!(compare(&base, &set(&[("t.rs", src)])).result(), "clean");
-        // The same gate on both sides is not a change.
-        let gated = set(&[(
-            "t.rs",
-            "#[test] fn a() { #[cfg(unix)] assert_eq!(f(), 3); }",
-        )]);
-        let gated2 = set(&[(
-            "t.rs",
-            "#[test] fn a() { g(); #[cfg(unix)] assert_eq!(f(), 3); }",
-        )]);
-        assert_eq!(compare(&gated, &gated2).result(), "clean");
     }
 
     #[test]

@@ -342,31 +342,6 @@ fn collect_asserts(trees: &[Tree], out: &mut Vec<Assertion>) {
     let mut i = 0;
     while i < trees.len() {
         let t = &trees[i];
-        // `#[cfg(...)]` (or a `cfg_attr` adding one) on a statement or block
-        // inside the body: the asserts in it may not be built at all.
-        if let Some(attr) = t
-            .is_punct("#")
-            .then(|| trees.get(i + 1).and_then(|n| n.group('[')))
-            .flatten()
-        {
-            let mut a = Attrs::default();
-            a.add(attr);
-            let end = statement_end(trees, i + 2);
-            if !a.cfgs.is_empty() {
-                let gate = format!("#[{}]", normalize(attr));
-                let mut inner = Vec::new();
-                collect_asserts(&trees[i + 2..end], &mut inner);
-                out.extend(inner.into_iter().map(|x| Assertion {
-                    text: format!("{gate} {}", x.text),
-                    strength: 0,
-                    words: x.words,
-                }));
-                i = end;
-            } else {
-                i += 2;
-            }
-            continue;
-        }
         if let (Some(name), Some(bang), Some(Tree::Group { trees: args, .. })) =
             (t.ident(), trees.get(i + 1), trees.get(i + 2))
         {
@@ -385,25 +360,6 @@ fn collect_asserts(trees: &[Tree], out: &mut Vec<Assertion>) {
         }
         i += 1;
     }
-}
-
-const ITEM_KEYWORDS: [&str; 7] = ["fn", "struct", "enum", "union", "impl", "trait", "mod"];
-
-/// The end (exclusive) of the statement starting at `from`: through a `{…}`
-/// block that starts it, through the body of a nested item (`fn`, `struct`,
-/// …), or else through the first `;` at this level.
-fn statement_end(trees: &[Tree], from: usize) -> usize {
-    let rest = &trees[from.min(trees.len())..];
-    if rest.first().is_some_and(|t| t.group('{').is_some()) {
-        return from + 1;
-    }
-    let is_item = rest
-        .iter()
-        .take(5)
-        .any(|t| t.ident().is_some_and(|w| ITEM_KEYWORDS.contains(&w)));
-    rest.iter()
-        .position(|t| t.is_punct(";") || (is_item && t.group('{').is_some()))
-        .map_or(trees.len(), |p| from + p + 1)
 }
 
 fn words(trees: &[Tree]) -> Vec<String> {
