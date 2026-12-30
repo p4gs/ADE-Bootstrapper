@@ -255,6 +255,19 @@ fn judge(old: &Located, new: &Located, out: &mut Vec<Finding>) {
         }
         _ => {}
     }
+    if b.should_panic.is_some()
+        && h.should_panic.is_some()
+        && b.should_panic_when != h.should_panic_when
+    {
+        let now = match &h.should_panic_when {
+            Some(cond) => format!("only under cfg({cond})"),
+            None => "always".to_string(),
+        };
+        flag(
+            FlagKind::Weakened,
+            format!("should_panic condition changed: now applies {now}{moved}"),
+        );
+    }
 
     for what in weaker_asserts(&b.asserts, &h.asserts) {
         flag(FlagKind::Weakened, format!("{what}{moved}"));
@@ -589,6 +602,7 @@ mod tests {
                 "#[cfg_attr(all(), cfg_attr(unix, ignore))]",
                 FlagKind::SwitchedOff,
             ),
+            ("#[r#ignore]", FlagKind::SwitchedOff),
         ];
         for (attr, kind) in cases {
             let base = set(&[("t.rs", PLAIN)]);
@@ -604,6 +618,84 @@ mod tests {
         let head = set(&[(
             "t.rs",
             &format!("#[cfg_attr(test, allow(dead_code))]\n{PLAIN}"),
+        )]);
+        assert_eq!(compare(&base, &head).result(), "clean");
+    }
+
+    #[test]
+    fn test_attribute_moved_under_cfg_attr_is_switched_off() {
+        let base = set(&[("t.rs", "#[test] fn a() { assert_eq!(1, 2); }")]);
+        for (src, cond) in [
+            (
+                "#[cfg_attr(any(), test)] fn a() { assert_eq!(1, 2); }",
+                "any()",
+            ),
+            (
+                "#[cfg_attr(feature = \"never\", test)] fn a() { assert_eq!(1, 2); }",
+                "feature=\"never\"",
+            ),
+            (
+                "fn a() { #![cfg_attr(any(), test)] assert_eq!(1, 2); }",
+                "any()",
+            ),
+            (
+                "#[cfg_attr(unix, cfg_attr(any(), test))] fn a() { assert_eq!(1, 2); }",
+                "all(unix,any())",
+            ),
+        ] {
+            let r = compare(&base, &set(&[("t.rs", src)]));
+            assert_eq!(flags(&r), vec![(FlagKind::SwitchedOff, "t.rs::a")], "{src}");
+            assert_eq!(
+                r.findings[0].detail,
+                format!("now only built under cfg({cond})")
+            );
+        }
+        // `cfg_attr(test, test)` always applies in a test build.
+        let head = set(&[(
+            "t.rs",
+            "#[cfg_attr(test, test)] fn a() { assert_eq!(1, 2); }",
+        )]);
+        assert_eq!(compare(&base, &head).result(), "clean");
+    }
+
+    #[test]
+    fn should_panic_moved_under_cfg_attr_is_weakened() {
+        let base = set(&[(
+            "t.rs",
+            "#[test] #[should_panic(expected = \"boom\")] fn a() { let _ = 1; }",
+        )]);
+        for src in [
+            "#[test] #[cfg_attr(any(), should_panic(expected = \"boom\"))] fn a() { let _ = 1; }",
+            "#[test] fn a() { #![cfg_attr(any(), should_panic(expected = \"boom\"))] let _ = 1; }",
+        ] {
+            let r = compare(&base, &set(&[("t.rs", src)]));
+            assert_eq!(flags(&r), vec![(FlagKind::Weakened, "t.rs::a")], "{src}");
+            assert_eq!(
+                r.findings[0].detail,
+                "should_panic condition changed: now applies only under cfg(any())"
+            );
+        }
+        // The other way round (conditional to always) also changes what passes.
+        let cond = set(&[("t.rs", "#[test] #[cfg_attr(unix, should_panic)] fn a() {}")]);
+        let always = set(&[("t.rs", "#[test] #[should_panic] fn a() {}")]);
+        assert_eq!(
+            compare(&cond, &always).findings[0].detail,
+            "should_panic condition changed: now applies always"
+        );
+        // The same condition on both sides is not a change.
+        let cond2 = set(&[(
+            "t.rs",
+            "#[test] #[cfg_attr(unix, should_panic)] fn a() { f(); }",
+        )]);
+        assert_eq!(compare(&cond, &cond2).result(), "clean");
+    }
+
+    #[test]
+    fn rename_with_a_harmless_inner_attribute_still_pairs() {
+        let base = set(&[("t.rs", "#[test] fn a() { assert_eq!(f(), 3); }")]);
+        let head = set(&[(
+            "t.rs",
+            "#[test] fn b() { #![allow(dead_code)] assert_eq!(f(), 3); }",
         )]);
         assert_eq!(compare(&base, &head).result(), "clean");
     }

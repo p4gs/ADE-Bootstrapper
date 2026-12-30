@@ -41,9 +41,11 @@ reported as deleted.
 
 Attributes count wherever Rust lets them apply to a test: on the function, as
 an inner attribute at the top of its body (`fn a() { #![ignore] ... }`), or
-inside `cfg_attr(pred, ...)`. An attribute inside `cfg_attr` is counted as if
-`pred` were true, because the check does not know which `cfg` options a test
-run will use.
+inside `cfg_attr(pred, ...)`. The check does not know which `cfg` options a
+test run will use, so it keeps the condition: `cfg_attr(pred, test)` counts as
+a test built only under `cfg(pred)` (switched off), an `ignore` or `cfg` that
+may apply counts as applying, and `should_panic` keeps its condition, so moving
+it under a `cfg_attr` or out of one is flagged as weakened.
 
 The overall result is `flagged`, `not-checked` or `clean`.
 
