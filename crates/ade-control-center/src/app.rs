@@ -159,7 +159,7 @@ fn toggle(ui: &mut egui::Ui, on: &mut bool, ax_label: &str) -> egui::Response {
     let label = ax_label.to_string();
     let selected = *on;
     response.widget_info(move || {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, selected, label.clone())
+        egui::WidgetInfo::selected(egui::Role::CheckBox, true, selected, label.clone())
     });
     if ui.is_rect_visible(rect) {
         let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
@@ -195,9 +195,8 @@ fn ax_button(
     }
     let response = ui.add_enabled(enabled, button);
     let label = ax_label.to_string();
-    response.widget_info(move || {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.clone())
-    });
+    response
+        .widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, true, label.clone()));
     response
 }
 
@@ -354,7 +353,7 @@ impl ControlCenterApp {
                         let ax = format!("Tab {label}");
                         response.clone().widget_info(move || {
                             egui::WidgetInfo::selected(
-                                egui::WidgetType::SelectableLabel,
+                                egui::Role::Button,
                                 true,
                                 selected,
                                 ax.clone(),
@@ -523,7 +522,7 @@ impl ControlCenterApp {
                     .on_hover_text(group.why);
                 let ax = format!("Why {}", group.name);
                 info.widget_info(move || {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Label, true, ax.clone())
+                    egui::WidgetInfo::labeled(egui::Role::Label, true, ax.clone())
                 });
                 if caps.len() > 1 {
                     ui.label(
@@ -695,7 +694,7 @@ impl ControlCenterApp {
                     ui.selectable_label(false, RichText::new(text).color(p.muted).size(11.0));
                 let ax = format!("Issues {}", cap.id);
                 response.clone().widget_info(move || {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, ax.clone())
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, ax.clone())
                 });
                 if response.clicked() {
                     if expanded {
@@ -723,11 +722,7 @@ impl ControlCenterApp {
                 .desired_width(460.0);
             let response = ui.add(edit);
             response.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::WidgetType::TextEdit,
-                    true,
-                    "Project path".to_string(),
-                )
+                egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Project path".to_string())
             });
             if ax_button(
                 ui,
@@ -1006,7 +1001,7 @@ impl ControlCenterApp {
                     .selectable_label(false, RichText::new(toggle_text).color(p.muted).size(11.0));
                 let ax = format!("Log {}", job.id);
                 response.clone().widget_info(move || {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, ax.clone())
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, ax.clone())
                 });
                 if response.clicked() {
                     if expanded {
