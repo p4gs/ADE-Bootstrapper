@@ -170,6 +170,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ade-test-guard"
+version = "0.2.0"
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
