@@ -5,6 +5,7 @@ members = [
   "crates/ade",
   "crates/ade-control-center",
   "crates/ade-status",
+  "crates/ade-test-guard",
 ]
 
 [workspace.package]
