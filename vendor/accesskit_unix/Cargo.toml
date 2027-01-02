@@ -1,0 +1,15 @@
+[package]
+name = "accesskit_unix"
+version = "0.21.1"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Empty stand-in: removes AccessKit's Linux adapter (and zbus 5) from a macOS-only app"
+
+[features]
+default = ["async-io"]
+async-io = []
+tokio = []
+
+[dependencies]
+accesskit = "0.24.0"
