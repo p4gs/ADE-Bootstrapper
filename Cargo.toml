@@ -6,6 +6,7 @@ members = [
   "crates/ade-control-center",
   "crates/ade-status",
 ]
+exclude = ["vendor/accesskit_unix"]
 
 [workspace.package]
 version = "0.2.0"
@@ -15,3 +16,13 @@ license = "MIT"
 [profile.release]
 opt-level = 2
 lto = "thin"
+
+# AccessKit's Linux adapter (accesskit_unix) pulls in zbus 5, whose zvariant,
+# zbus_names and zvariant_derive are unmaintained (RUSTSEC-2026-0370, -0371,
+# -0372; their code moved into zbus 6). The Control Center ships on macOS only,
+# where that adapter is never compiled, so we swap in an empty stand-in
+# (vendor/accesskit_unix) to drop zbus from Cargo.lock. On Linux this means no
+# screen reader support. Remove this patch, the exclude above and the vendor
+# directory when AccessKit moves to zbus 6 or when the app is ported to Linux.
+[patch.crates-io]
+accesskit_unix = { path = "vendor/accesskit_unix" }
